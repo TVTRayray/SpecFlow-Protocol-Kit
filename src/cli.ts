@@ -444,6 +444,7 @@ function usage(): string {
   return `SpecFlow v0.1
 
 Usage:
+  specflow version
   specflow init [path]
   specflow new <change-id> [--prd <path> ...] [--label <label> ...]
   specflow add-spec <change-id> <spec-id> <title> [--depends-on <spec-id> ...] [--path <glob> ...]
@@ -476,10 +477,11 @@ async function commandInit(target = process.cwd()): Promise<void> {
   const templates = join(runtimeRoot, "02-project-template");
   await cp(join(templates, "config.template.yaml"), join(targetDir, "config.yaml"));
   await cp(join(templates, "project-state.template.yaml"), join(targetDir, "state.yaml"));
+  await cp(join(templates, "orchestrator.template.md"), join(targetDir, "ORCHESTRATOR.md"));
   await cp(join(templates, "design-charter.template.md"), join(root, "docs", "design", "design-charter.md"));
   await cp(join(templates, "design-tokens.template.md"), join(root, "docs", "design", "design-tokens.md"));
   await cp(join(templates, "visual-qa-checklist.template.md"), join(root, "docs", "design", "visual-qa-checklist.md"));
-  console.log(`Initialized SpecFlow in ${targetDir}`);
+  console.log(`Initialized SpecFlow in ${targetDir}. Fill in .specflow/ORCHESTRATOR.md (project rules for the orchestrator) and .specflow/config.yaml.`);
 }
 
 async function commandNew(changeId: string, prds: string[], labels: string[]): Promise<void> {
@@ -1151,6 +1153,11 @@ async function commandArchive(changeId: string): Promise<void> {
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
   if (!command || ["help", "--help", "-h"].includes(command)) return console.log(usage());
+  if (["version", "--version", "-V"].includes(command)) {
+    // A vendored runtime (.spec-workflow/) carries VERSION; a kit checkout does not.
+    const versionFile = join(runtimeRoot, "VERSION");
+    return console.log(await exists(versionFile) ? (await readFile(versionFile, "utf8")).trimEnd() : `kit checkout: ${runtimeRoot}`);
+  }
   if (command === "init") return commandInit(args[0]);
   if (command === "new") {
     const [changeId, ...rest] = args;

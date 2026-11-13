@@ -9,13 +9,15 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "check": "npm run build",
-    "test": "node --test dist/cli.test.js"
+    "test": "node --test dist/cli.test.js",
+    "vendor": "node scripts/vendor.mjs"
   },
   "dependencies": {
     "yaml": "^2.8.1"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "esbuild": "0.28.2",
     "typescript": "^5.8.3"
   }
 }

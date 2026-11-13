@@ -65,13 +65,25 @@ PRD → change 规划 → 人工批准 → 实现 → QA → 自动修复（受�
 
 ## v0.1 CLI
 
-本仓库已提供本地 TypeScript runtime 的第一版。安装依赖并构建后，可用 `node dist/cli.js` 运行：
+本仓库是 SpecFlow 的**基准**（开发与测试 runtime 的地方）。项目不直接引用基准路径，而是把一份打包好的只读副本安装进项目根目录的 `.spec-workflow/`：
 
 ```bash
 npm install
-npm run build
-node dist/cli.js init /path/to/your-project
+npm run vendor -- /path/to/your-project      # 安装或升级 .spec-workflow/
+cd /path/to/your-project
+.spec-workflow/bin/specflow init             # 首次：创建 .specflow/（数据与项目配置）
 ```
+
+```text
+<project>/
+  .spec-workflow/        工具：单文件零依赖 runtime（dist/specflow.mjs）、模板、协议文档、VERSION、MANIFEST.sha256
+                         只读、整体替换、随项目提交，worktree 与其他机器自动获得同一版本
+  .specflow/             数据：config.yaml、changes/、system-specs/、history/、ORCHESTRATOR.md（项目规则）
+```
+
+- 项目特有行为只写进 `.specflow/config.yaml`（如 `hc.prompt_append`、`hc.spec_args`、`execution.implementer_paths`）与 `.specflow/ORCHESTRATOR.md`；不改 `.spec-workflow/`。
+- runtime 需要改动时改基准并提交，再重新 `npm run vendor`。升级会校验 `MANIFEST.sha256`，发现项目里的副本被改过就拒绝覆盖（`--force` 才丢弃）；基准有未提交改动时也拒绝安装（`--allow-dirty` 例外），保证 `VERSION` 能对应到具体 commit。
+- 主控 Agent 的通用手册是 `.spec-workflow/docs/03-guides/orchestrator.md`，项目规则写在 `.specflow/ORCHESTRATOR.md`。
 
 当前命令覆盖 `init`、`new`、`add-spec`、`submit-plan`、`approve`、`resolve`、`status`、`brief`、`next`、`validate`、`dispatch`、`dispatch-subagent`、`monitor`、`approve-agent`、`prompt`、`import-result`、`reopen-qa` 与 `archive`。默认 adapter 是 Manual Adapter：它生成可交给任意 Agent 的任务包和可复制提示词。将 role 路由到 `hc` 时，dispatch 通过 herdr-core 在后台终端启动 Agent 并记录其地址；路由到旧版 `herdr` 时，运行在 Herdr pane 中的 CLI 会尝试自动创建兄弟 pane、唤起 Agent，并提供主动状态探查和显式权限审批；不在 Herdr 环境中则安全降级为 Manual Adapter。具体用法见 [快速上手](03-guides/quickstart.md)。
 

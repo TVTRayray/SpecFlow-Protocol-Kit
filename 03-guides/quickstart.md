@@ -2,24 +2,27 @@
 
 本指南描述 SpecFlow v0.1 的实际交互。它提供本地 runtime 与 Manual Adapter；仍可由 `operator_runtime` 代表团队完成跨工具的人工交接。
 
-先在本仓库构建 CLI：
+先在基准仓库把 runtime 安装进业务项目（之后升级也是同一条命令）：
 
 ```bash
 npm install
-npm run build
+npm run vendor -- /path/to/your-project
 ```
+
+下文的 `node /path/to/specflow-protocol-kit/dist/cli.js` 在业务项目中均可写作 `.spec-workflow/bin/specflow`。
 
 ## 1. 初始化项目
 
-在业务仓库创建 `.specflow/`，复制以下模板：
+在业务仓库根目录创建 `.specflow/`，复制以下模板：
 
 ```bash
-node /path/to/specflow-protocol-kit/dist/cli.js init .
+.spec-workflow/bin/specflow init
 ```
 
 ```text
 .specflow/config.yaml                 ← config.template.yaml
 .specflow/state.yaml                  ← 派生项目索引，复制 project-state.template.yaml
+.specflow/ORCHESTRATOR.md             ← orchestrator.template.md（主控 Agent 的项目规则）
 .specflow/system-specs/
 .specflow/changes/
 ```

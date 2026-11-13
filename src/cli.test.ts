@@ -835,3 +835,38 @@ test("rejects hc labels that would overwrite the runtime's own labels", async ()
     await rm(project, { recursive: true, force: true });
   }
 });
+
+async function vendor(project: string, ...flags: string[]): Promise<string> {
+  const { stdout } = await execFile(process.execPath, [join(process.cwd(), "scripts", "vendor.mjs"), project, "--allow-dirty", ...flags], { cwd: process.cwd() });
+  return stdout;
+}
+
+test("vendors a self-contained runtime that initializes a project and refuses to overwrite local edits", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-vendor-"));
+  try {
+    assert.match(await vendor(project), /Installed .*\.spec-workflow/);
+    const sf = join(project, ".spec-workflow", "bin", "specflow");
+    const sfRun = async (...args: string[]) => (await execFile(sf, args, { cwd: project })).stdout;
+    assert.match(await sfRun("version"), /^kit: specflow-protocol-kit\ncommit: \w+/);
+    await sfRun("init");
+    assert.match(await readFile(join(project, ".specflow", "ORCHESTRATOR.md"), "utf8"), /\.spec-workflow\/docs\/03-guides\/orchestrator\.md/);
+    await sfRun("new", "vendored");
+    await sfRun("add-spec", "vendored", "core", "Core");
+    await sfRun("submit-plan", "vendored");
+    await sfRun("approve", "vendored");
+    assert.match(await sfRun("next", "vendored"), /specflow dispatch vendored implementer --spec core/);
+    assert.ok((await readdir(join(project, ".spec-workflow", "docs", "03-guides"))).includes("orchestrator.md"));
+    assert.ok(!(await readdir(join(project, ".spec-workflow"))).includes("node_modules"));
+
+    const tampered = join(project, ".spec-workflow", "02-project-template", "qa-report.template.md");
+    await writeFile(tampered, "local edit\n");
+    await assert.rejects(() => vendor(project), /modified: 02-project-template\/qa-report\.template\.md/);
+    assert.equal(await readFile(tampered, "utf8"), "local edit\n");
+    assert.match(await vendor(project, "--force"), /Upgraded/);
+    assert.notEqual(await readFile(tampered, "utf8"), "local edit\n");
+    assert.match(await vendor(project), /Upgraded/);
+    assert.deepEqual((await readdir(project)).filter((name) => name.startsWith(".spec-workflow")), [".spec-workflow"]);
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
