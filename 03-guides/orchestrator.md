@@ -101,9 +101,36 @@ D=.specflow/changes/$C
 
 ## 8. 恢复与上下文管理
 
-主控会话是**可丢弃的**：状态在 `.specflow/`，worker 以 `--outlive-parent` 运行，重启不会丢工作。
+主控**会话**是可丢弃的：状态在 `.specflow/`，worker 以 `--outlive-parent` 运行，换会话不会丢工作。要区分两层：
 
-- **恢复**：新会话 → 读本文件与 `.specflow/ORCHESTRATOR.md` → `$SF brief $C` → 按 §3 继续。不要 resume 旧会话（缓存过期后重放整段历史的成本远高于读这几份文件）。
-- **worker 汇报地址**：项目配置 `hc.report_to` 为固定名称且主控终端以该名称运行时，重启后 worker 照常汇报。否则 worker 汇报到旧地址：对 `brief` 中每个存活 worker 执行 `hc send <t> "编排者地址已变为 $HC_TERMINAL_ID，完成后改向该地址 hc send"`。
-- **lease 在、worker 不在**：看 worktree 是否有未提交改动；向人报告，由人决定等待 lease 过期后重新派发（新 worker 先盘点已有改动再续作），不要重复派发。
-- **主动重启的时机**：每个 spec 通过 QA 并提交后，是最干净的切点——此时没有在途工作，全部状态已落盘。上下文已经较大时，建议人在这里开新会话。
+| 层 | 例子 | 决定什么 |
+|---|---|---|
+| hc 终端 | 地址 `t5x`、名称 `orchestrator` | worker 往哪里 `hc send`；hc 的 blocked/error/exited 通知发给谁（worker 记录的 `parent`） |
+| Agent 会话 | 终端里运行的 `claude` 及其上下文 | 用量、缓存、是否带着无关历史 |
+
+用量和缓存只与会话有关，汇报与通知只与终端有关。所以**换会话，不换终端**。
+
+### 8.1 开新会话（默认做法）：同一终端里 `/clear`
+
+时机：每天开工、每个 spec 通过 QA 并提交后（没有在途工作，状态全部落盘）、上下文已经较大时。
+
+1. 在主控终端执行 `/clear`，然后执行恢复命令 `/sf-resume [change-id]`（模板见 `02-project-template/orchestrator-resume.command.md`）。没有该命令时，手动执行：读本文件与 `.specflow/ORCHESTRATOR.md` → `$SF brief $C` → 按 §3 继续。
+2. 不要 resume 旧会话：缓存过期后，resume 要把整段历史重新处理一遍，成本远高于读这几份文件（约 1 万 token）。
+3. 终端没变，所以 worker 的汇报地址和 hc 通知都照常有效，不需要通知 worker。`/clear` 之后到达的消息会成为新会话的第一条输入；按本手册，任何唤醒都先 `brief`，因此能正确接续。
+4. 不要在主控终端里退出 Agent 回到 shell 再重新启动：两者之间若有 hc 通知或 worker 报告到达，这段文字会被输入到 shell 提示符。用 `/clear` 就没有这个空档。
+
+### 8.2 终端本身被换掉（关闭 tab、core 或 herdr-app 崩溃、Agent 进程退出）
+
+新终端的地址变了：
+
+- worker 的 `hc send` 发往旧地址。若项目配置了 `hc.report_to: <名称>`，并且新主控终端是以该名称启动的，汇报会自动到达新终端；否则对 `brief` 中每个存活 worker 执行 `hc send <t> "编排者地址已变为 $HC_TERMINAL_ID，完成后改向该地址 hc send"`。
+- **hc 通知不会跟随到新终端**（即使同名）：worker 的 `parent` 仍是旧终端。新主控要主动检查：对每个有效 lease 的 worker 执行 `$SF monitor $C <T>` 或 `hc get <t>`，处理其中的 blocked/exited。
+- 名称只能在创建终端时指定。要用固定名称时这样启动主控（`herdr.space` / `herdr.tab` 标签让它显示在 herdr-app 当前 tab 中，`--keep` 让 core 丢失进程时保留终端）：
+
+```bash
+hc run --keep --name orchestrator --label herdr.space=<space-id> --label herdr.tab=<tab-id> -- claude
+```
+
+### 8.3 lease 在、worker 不在
+
+先看 worktree 是否有未提交的改动，再向人报告。由人决定等待 lease 过期后重新派发（新 worker 先盘点已有改动再续作），不要重复派发。
