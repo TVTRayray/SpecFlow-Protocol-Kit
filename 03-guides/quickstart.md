@@ -99,6 +99,15 @@ node /path/to/specflow-protocol-kit/dist/cli.js import-result add-team-permissio
 node /path/to/specflow-protocol-kit/dist/cli.js status
 ```
 
+主控会话（或重启后的新会话）恢复上下文时，不需要读完整个 `state.yaml`：
+
+```bash
+node /path/to/specflow-protocol-kit/dist/cli.js brief [change-id] [--events 10]   # 规格进度、lease、最近事件和下一步
+node /path/to/specflow-protocol-kit/dist/cli.js next [change-id] [--json]         # 只输出下一步动作及对应命令
+```
+
+两者都是只读命令：按与下一次 `dispatch` 相同的规则判断 lease 是否过期，但不会写入任何状态。`next` 的动作类型为 `dispatch`（编排器可直接执行）、`wait`（等待 worker 结果）、`operator`（编排器检查后执行）、`human`（需要人工批准或决策）和 `anomaly`（状态异常，先检查 history）。
+
 若状态进入 `blocked` 或 `decision_required`，人类给出决定后由 operator_runtime 显式恢复：
 
 ```bash

@@ -72,7 +72,19 @@ interface Config {
   agents?: Record<string, { adapter?: string }>;
   routing?: { planner?: string; implementer?: string; reviewer?: string; overrides?: RouteOverride[] };
   subagents?: { default?: "forbidden" | "orchestrator_only"; allowed_callers?: string[]; allowed_roles?: SubagentRole[]; max_depth?: number; max_concurrency?: number; max_runtime_minutes?: number; writable_paths?: string[]; require_bounded_task?: boolean; can_spawn_subagents?: boolean; adapter?: string };
-  herdr?: { kind?: Partial<Record<Role, string>>; args?: Partial<Record<Role, string[]>>; inherit_env?: string[]; direction?: "right" | "down"; start_timeout_ms?: number };
+  hc?: HcConfig;
+  herdr?: { kind?: Partial<Record<Role, string>>; args?: Partial<Record<Role, string[]>>; spec_args?: Record<string, Partial<Record<Role, string[]>>>; inherit_env?: string[]; direction?: "right" | "down"; start_timeout_ms?: number };
+}
+
+interface HcConfig {
+  command?: Partial<Record<Role, string[]>>;
+  args?: Partial<Record<Role, string[]>>;
+  spec_args?: Record<string, Partial<Record<Role, string[]>>>;
+  inherit_env?: string[];
+  labels?: Record<string, string>;
+  prompt_append?: Partial<Record<Role | "all", string>>;
+  report_to?: string;
+  outlive_parent?: boolean;
 }
 
 interface Task {
@@ -89,7 +101,7 @@ interface Task {
   next_on_success: string;
   subagents: "forbidden" | "orchestrator_only";
   subagent_role?: SubagentRole;
-  runtime?: HerdrRuntime;
+  runtime?: HerdrRuntime | HcRuntime;
 }
 
 interface Result {
@@ -132,6 +144,36 @@ interface HerdrRuntime {
   pane_id: string;
   state: HerdrState;
   approval_required?: boolean;
+}
+
+interface HcRuntime {
+  provider: "hc";
+  address: string;
+  name: string;
+  state: string;
+  report_to?: string;
+  command: string[];
+  approval_required?: boolean;
+}
+
+async function hcCommand(args: string[], project: string): Promise<any> {
+  const { stdout } = await execFile("hc", args, { cwd: project, env: process.env, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
+  return JSON.parse(stdout);
+}
+
+// hc names: 1-32 chars of a-z 0-9 - _, unique among live terminals; the task suffix keeps repeat dispatches distinct.
+function hcWorkerName(role: Role, specId: string | undefined, taskId: string): string {
+  const short = { planner: "plan", implementer: "impl", reviewer: "rev" }[role];
+  const suffix = taskId.slice(-5).toLowerCase().replace(/[^a-z0-9]/g, "x");
+  const middle = (specId ?? "change").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").slice(0, 32 - short.length - suffix.length - 2);
+  return `${short}-${middle}-${suffix}`;
+}
+
+function describeRuntime(runtime: Task["runtime"]): string {
+  if (!runtime) return "";
+  return runtime.provider === "hc"
+    ? `worker: ${runtime.name} (${runtime.address}, ${runtime.state})`
+    : `worker: ${runtime.agent_name} (pane ${runtime.pane_id}, ${runtime.state})`;
 }
 
 async function herdrCommand(args: string[], project: string): Promise<any> {
@@ -206,7 +248,17 @@ function validateConfig(config: Config): void {
   if (subagents?.writable_paths?.length) fail("subagents.writable_paths must be empty.");
   if (subagents?.require_bounded_task === false) fail("subagents.require_bounded_task must remain true.");
   if (config.herdr?.inherit_env !== undefined && (!Array.isArray(config.herdr.inherit_env) || config.herdr.inherit_env.some((name) => typeof name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)))) fail("herdr.inherit_env must be a list of environment variable names.");
+  const envNames = (value: unknown) => Array.isArray(value) && value.every((name) => typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+  const argLists = (value: unknown) => typeof value === "object" && value !== null && Object.values(value).every((args) => Array.isArray(args) && args.every((arg) => typeof arg === "string"));
+  const hc = config.hc;
+  if (hc?.inherit_env !== undefined && !envNames(hc.inherit_env)) fail("hc.inherit_env must be a list of environment variable names.");
+  for (const key of ["command", "args"] as const) if (hc?.[key] !== undefined && !argLists(hc[key])) fail(`hc.${key} must map roles to lists of strings.`);
+  for (const [role, command] of Object.entries(hc?.command ?? {})) if (!command?.length) fail(`hc.command.${role} must not be empty.`);
+  for (const [specId, byRole] of Object.entries(hc?.spec_args ?? {})) if (!argLists(byRole)) fail(`hc.spec_args.${specId} must map roles to lists of strings.`);
+  for (const [key, value] of Object.entries(hc?.labels ?? {})) if (typeof value !== "string" || key.startsWith("specflow.")) fail(`hc.labels.${key} must be a string and must not use the reserved specflow. prefix.`);
+  if (hc?.report_to !== undefined && (typeof hc.report_to !== "string" || !hc.report_to)) fail("hc.report_to must be a terminal address or name.");
   for (const [role, args] of Object.entries(config.herdr?.args ?? {})) if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string")) fail(`herdr.args.${role} must be a list of strings.`);
+  for (const [specId, byRole] of Object.entries(config.herdr?.spec_args ?? {})) for (const [role, args] of Object.entries(byRole ?? {})) if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string")) fail(`herdr.spec_args.${specId}.${role} must be a list of strings.`);
 }
 
 async function readConfig(project = process.cwd()): Promise<Config> {
@@ -398,6 +450,8 @@ Usage:
   specflow add-path <change-id> <spec-id> --path <glob> [--path <glob> ...] --reason <text> --confirm
   specflow submit-plan <change-id>
   specflow status [change-id]
+  specflow brief [change-id] [--events <n>]
+  specflow next [change-id] [--json]
   specflow validate [change-id]
   specflow approve <change-id>
   specflow resolve <change-id> <previous|planning|ready|repairing|cancelled> [--reason <text>]
@@ -521,6 +575,146 @@ async function commandStatus(changeId?: string): Promise<void> {
     const summary = change.specs.length ? change.specs.map((spec) => `${spec.id}:${spec.state}`).join(", ") : "no specs yet";
     console.log(`${change.change_id}  ${change.state}  ${summary}`);
   }
+}
+
+interface NextAction {
+  kind: "dispatch" | "wait" | "operator" | "human" | "anomaly";
+  detail: string;
+  command?: string;
+  spec_id?: string;
+  task_id?: string;
+}
+
+async function changeIds(changeId?: string): Promise<string[]> {
+  if (changeId) return [changeId];
+  const dir = join(flowDir(), "changes");
+  if (!(await exists(dir))) return [];
+  return (await readdir(dir, { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+}
+
+function relativeTime(iso: string): string {
+  const minutes = Math.round((Date.parse(iso) - Date.now()) / 60_000);
+  const size = Math.abs(minutes);
+  const text = size >= 60 ? `${Math.floor(size / 60)}h${String(size % 60).padStart(2, "0")}m` : `${size}m`;
+  return minutes >= 0 ? `in ${text}` : `${text} ago`;
+}
+
+// Read-only: derives the operator's next steps from a copy of the change, applying lease expiry exactly as the next dispatch would.
+function nextActions(source: Change, config: Config): { change: Change; expired: Lease[]; actions: NextAction[] } {
+  const change = structuredClone(source);
+  const before = change.leases;
+  expireLeases(change);
+  const expired = before.filter((lease) => !change.leases.includes(lease));
+  const c = change.change_id;
+  const actions: NextAction[] = [];
+  const label = (lease: Lease) => `${lease.role === "subagent" ? `subagent:${lease.subagent_role ?? "?"}` : lease.role}${lease.spec_id ? `:${lease.spec_id}` : ""}`;
+  for (const lease of expired) {
+    actions.push({ kind: "operator", spec_id: lease.spec_id, task_id: lease.task_id, detail: `Lease for ${label(lease)} task ${lease.task_id} expired ${relativeTime(lease.expires_at)}. If its worker finished, import the result now; the next dispatch reclaims the lease and rejects that result afterwards.` });
+  }
+  if (["archived", "cancelled"].includes(change.state)) return { change, expired, actions };
+  for (const lease of change.leases) {
+    actions.push({ kind: "wait", spec_id: lease.spec_id, task_id: lease.task_id, detail: `Wait for ${label(lease)} task ${lease.task_id} (lease expires ${relativeTime(lease.expires_at)}); import its result when the worker reports.`, command: `specflow import-result ${c} ${lease.task_id} .specflow/changes/${c}/handoffs/${lease.task_id}.result.yaml` });
+  }
+  const resolveCommand = `specflow resolve ${c} <previous|planning|ready|repairing|cancelled> --reason "<decision>"`;
+  switch (change.state) {
+    case "draft":
+    case "planning":
+      if (change.leases.some((lease) => lease.role === "planner")) break;
+      if (!change.specs.length) actions.push({ kind: "dispatch", detail: "No specs yet: dispatch the planner to write proposal, Delta Specs and tasks.", command: `specflow dispatch ${c} planner` });
+      else actions.push({ kind: "operator", detail: "Check the planning artifacts, then submit the plan for human approval.", command: `specflow submit-plan ${c}` });
+      break;
+    case "awaiting_plan_approval":
+      actions.push({ kind: "human", detail: "Plan is waiting for human approval.", command: `specflow approve ${c}` });
+      break;
+    case "decision_required":
+    case "blocked": {
+      const cause = [...change.history].reverse().find((event) => ["decision_required", "task_blocked", "blocked"].includes(event.event));
+      actions.push({ kind: "human", detail: `Change is ${change.state}${cause?.detail ? `: ${cause.detail}` : ""}${change.resume_state ? ` (resume_state: ${change.resume_state})` : ""}. A human decides, then the operator records it.`, command: resolveCommand });
+      break;
+    }
+    case "awaiting_archive_approval":
+      actions.push({ kind: "operator", detail: "All specs passed QA: run the full checks, record real results in test_report.md, then validate.", command: `specflow validate ${c}` });
+      actions.push({ kind: "human", detail: "After human acceptance, archive merges the Delta Specs into System Specs.", command: `specflow archive ${c}` });
+      break;
+    default: {
+      const max = config.execution?.max_parallel_workers;
+      let free = max === undefined ? Number.POSITIVE_INFINITY : max - change.leases.length;
+      let deferred = 0;
+      for (const spec of change.specs) {
+        if (change.leases.some((lease) => lease.spec_id === spec.id)) continue;
+        let action: NextAction | undefined;
+        if (spec.state === "ready") action = { kind: "dispatch", spec_id: spec.id, detail: `Dispatch the implementer for ${spec.id}.`, command: `specflow dispatch ${c} implementer --spec ${spec.id}` };
+        else if (spec.state === "repairing") action = { kind: "dispatch", spec_id: spec.id, detail: `Dispatch a repair round for ${spec.id} (attempt ${spec.qa_attempts}); fix only the findings in ${spec.qa_report ?? "the latest QA report"}.`, command: `specflow dispatch ${c} implementer --spec ${spec.id}` };
+        else if (spec.state === "reviewing") action = { kind: "dispatch", spec_id: spec.id, detail: `Dispatch the reviewer for ${spec.id}.`, command: `specflow dispatch ${c} reviewer --spec ${spec.id}` };
+        else if (spec.state === "implementing") action = { kind: "anomaly", spec_id: spec.id, detail: `Spec ${spec.id} is implementing without a lease; inspect state.yaml history before dispatching.` };
+        if (!action) continue;
+        if (action.kind === "dispatch" && free <= 0) { deferred += 1; continue; }
+        if (action.kind === "dispatch") free -= 1;
+        actions.push(action);
+      }
+      if (deferred) actions.push({ kind: "wait", detail: `${deferred} more dispatch(es) become possible when a worker finishes (max_parallel_workers: ${max}).` });
+      if (!actions.length) {
+        const waiting = change.specs.filter((spec) => spec.state === "todo").map((spec) => `${spec.id} (needs ${spec.depends_on.join(", ") || "nothing"})`);
+        actions.push({ kind: "anomaly", detail: change.specs.length && change.specs.every((spec) => spec.state === "qa_passed")
+          ? `All specs passed QA but the change is still ${change.state}; inspect state.yaml.`
+          : `No runnable spec in state ${change.state}.${waiting.length ? ` Waiting on dependencies: ${waiting.join("; ")}.` : ""}` });
+      }
+    }
+  }
+  return { change, expired, actions };
+}
+
+function formatActions(actions: NextAction[]): string[] {
+  if (!actions.length) return ["  (nothing to do)"];
+  return actions.flatMap((action) => [`  [${action.kind}] ${action.detail}`, ...(action.command ? [`      $ ${action.command}`] : [])]);
+}
+
+async function commandNext(changeId: string | undefined, json: boolean): Promise<void> {
+  const config = await readConfig();
+  const ids = await changeIds(changeId);
+  const results = await Promise.all(ids.map(async (id) => {
+    const { change, actions } = nextActions(await readChange(id), config);
+    return { change_id: change.change_id, state: change.state, actions };
+  }));
+  if (json) return console.log(JSON.stringify(changeId ? results[0] : results, null, 2));
+  if (!results.length) return console.log("No active changes.");
+  console.log(results.map((result) => [`${result.change_id}  ${result.state}`, ...formatActions(result.actions)].join("\n")).join("\n\n"));
+}
+
+async function commandBrief(changeId: string | undefined, eventCount: number): Promise<void> {
+  const config = await readConfig();
+  const ids = await changeIds(changeId);
+  if (!ids.length) return console.log("No active changes.");
+  const sections: string[] = [];
+  for (const id of ids) {
+    const source = await readChange(id);
+    const { change, expired, actions } = nextActions(source, config);
+    const lines = [`# ${change.change_id}  state: ${change.state}  updated ${relativeTime(source.updated_at)}${change.labels?.length ? `  labels: ${change.labels.join(", ")}` : ""}`];
+    const passed = change.specs.filter((spec) => spec.state === "qa_passed").length;
+    lines.push("", `Specs (${passed}/${change.specs.length} qa_passed)`);
+    const width = Math.max(0, ...change.specs.map((spec) => spec.id.length));
+    for (const spec of change.specs) {
+      const extras = [spec.depends_on.length ? `deps: ${spec.depends_on.join(", ")}` : "", spec.qa_attempts ? `repairs: ${spec.qa_attempts}` : "", spec.qa_report ? `qa: ${spec.qa_report}` : ""].filter(Boolean).join("  ");
+      lines.push(`  ${spec.id.padEnd(width)}  ${spec.state.padEnd(12)}${extras ? `  ${extras}` : ""}`.trimEnd());
+    }
+    lines.push("", "Leases");
+    if (!source.leases.length) lines.push("  (none)");
+    for (const lease of source.leases) {
+      const handoff = join(changeDir(id), "handoffs", `${lease.task_id}.yaml`);
+      const runtime = (await exists(handoff)) ? (await readYaml<Task>(handoff)).runtime : undefined;
+      const status = expired.includes(lease) || Date.parse(lease.expires_at) <= Date.now() ? `EXPIRED ${relativeTime(lease.expires_at)}` : `expires ${relativeTime(lease.expires_at)}`;
+      lines.push(`  ${lease.task_id}  ${lease.role}${lease.spec_id ? `:${lease.spec_id}` : ""}  ${status}${runtime ? `  ${describeRuntime(runtime)}` : ""}`);
+    }
+    const recent = eventCount > 0 ? source.history.slice(-eventCount) : [];
+    lines.push("", `Recent events (last ${recent.length} of ${source.history.length})`);
+    for (const event of recent) {
+      const detail = event.detail && event.detail.length > 160 ? `${event.detail.slice(0, 157)}...` : event.detail;
+      lines.push(`  ${event.at.slice(0, 16).replace("T", " ")}  ${event.event}${detail ? `  ${detail}` : ""}`);
+    }
+    lines.push("", "Next", ...formatActions(actions));
+    sections.push(lines.join("\n"));
+  }
+  console.log(sections.join("\n\n"));
 }
 
 async function commandValidate(changeId?: string): Promise<void> {
@@ -670,7 +864,9 @@ async function commandDispatch(changeId: string, role: Role, specId?: string): P
         const agentName = `${role}-${taskId}`.slice(0, 32).replace(/[^a-z0-9_-]/g, "-");
         const kind = config.herdr?.kind?.[role] ?? "codex";
         const startTimeout = String(config.herdr?.start_timeout_ms ?? 30_000);
-        const nativeArgs = config.herdr?.args?.[role] ?? [];
+        // Per-spec override (e.g. a different --model for a harder slice) wins over the role default.
+        const nativeArgs = (spec ? config.herdr?.spec_args?.[spec.id]?.[role] : undefined) ?? config.herdr?.args?.[role] ?? [];
+        if (nativeArgs.length) record(change, "herdr_agent_args", `${role}${spec ? `:${spec.id}` : ""}: ${nativeArgs.join(" ")}`);
         await startHerdrAgent(["agent", "start", agentName, "--kind", kind, "--pane", paneId, "--timeout", startTimeout, ...(nativeArgs.length ? ["--", ...nativeArgs] : [])], process.cwd());
         await herdrCommand(["agent", "wait", agentName, "--until", "idle", "--timeout", startTimeout], process.cwd());
         await herdrCommand(["agent", "prompt", agentName, taskPrompt(task)], process.cwd());
@@ -682,11 +878,45 @@ async function commandDispatch(changeId: string, role: Role, specId?: string): P
       }
     }
   }
+  if (adapterName === "hc") {
+    try {
+      const hc = config.hc ?? {};
+      const command = hc.command?.[role] ?? ["claude"];
+      const nativeArgs = (spec ? hc.spec_args?.[spec.id]?.[role] : undefined) ?? hc.args?.[role] ?? [];
+      // Workers report to a fixed name when configured, so a restarted orchestrator keeps receiving them.
+      const reportTo = hc.report_to ?? process.env.HC_TERMINAL_ID;
+      const prompt = [
+        taskPrompt(task),
+        hc.prompt_append?.all,
+        hc.prompt_append?.[role],
+        reportTo ? `完成（已写好 result.yaml）或卡住时，运行 hc send ${reportTo} "<一句话结果或阻塞原因>" 通知编排者。` : undefined,
+      ].filter((part): part is string => Boolean(part?.trim())).join("\n\n");
+      // hc terminals start from the core's environment, not the caller's; forward selected variables through env(1).
+      const forwarded = (hc.inherit_env ?? []).flatMap((name) => process.env[name] !== undefined ? [`${name}=${process.env[name]}`] : []);
+      const name = hcWorkerName(role, spec?.id, taskId);
+      const labels: Record<string, string> = { ...(hc.labels ?? {}), "specflow.change": changeId, "specflow.task": taskId, "specflow.role": role, ...(spec ? { "specflow.spec": spec.id } : {}) };
+      const response = await hcCommand([
+        "run", "--bg", "--json", "--name", name, "--cwd", process.cwd(),
+        ...(hc.outlive_parent === false ? [] : ["--outlive-parent"]),
+        ...Object.entries(labels).flatMap(([key, value]) => ["--label", `${key}=${value}`]),
+        "--", ...(forwarded.length ? ["env", ...forwarded] : []), ...command, ...nativeArgs, prompt,
+      ], process.cwd());
+      const address = response?.address;
+      if (typeof address !== "string" || !address) fail("hc did not return a terminal address.");
+      task.runtime = { provider: "hc", address, name, state: "working", ...(reportTo ? { report_to: reportTo } : {}), command: [...command, ...nativeArgs] };
+      record(change, "hc_worker_started", `${name}:${address}: ${[...command, ...nativeArgs].join(" ")}${reportTo ? ` -> ${reportTo}` : ""}`);
+      await writeYaml(join(changeDir(changeId), "handoffs", `${taskId}.yaml`), task);
+    } catch (error) {
+      const detail = error instanceof Error ? (error as Error & { stderr?: string }).stderr?.trim() || error.message : String(error);
+      record(change, "adapter_fallback", `hc launch failed: ${detail}`);
+    }
+  }
   if (role === "reviewer") {
     await cp(join(runtimeRoot, "02-project-template", "qa-report.template.md"), join(changeDir(changeId), "reviews", `${taskId}.md`));
   }
   await saveChange(change);
-  console.log(`Dispatched ${role} task ${taskId}. Handoff: .specflow/changes/${changeId}/handoffs/${taskId}.yaml`);
+  const worker = task.runtime ? ` ${describeRuntime(task.runtime)}.` : adapterName === "manual" || change.history.at(-1)?.event === "adapter_fallback" ? ` Manual handoff: specflow prompt ${changeId} ${taskId}.` : "";
+  console.log(`Dispatched ${role} task ${taskId}. Handoff: .specflow/changes/${changeId}/handoffs/${taskId}.yaml.${worker}`);
 }
 
 async function commandDispatchSubagent(changeId: string, subagentRole: SubagentRole, specId: string | undefined, taskDescription: string): Promise<void> {
@@ -723,7 +953,21 @@ async function commandPrompt(changeId: string, taskId: string): Promise<void> {
 
 async function commandMonitor(changeId: string, taskId: string, wait: boolean, timeout: string): Promise<void> {
   const task = await readYaml<Task>(join(changeDir(changeId), "handoffs", `${taskId}.yaml`));
-  if (task.runtime?.provider !== "herdr") fail(`Task ${taskId} is not running through Herdr.`);
+  if (task.runtime?.provider === "hc") {
+    const runtime = task.runtime;
+    const seconds = String(Math.max(1, Math.round(Number(timeout) / 1000)));
+    const response = await hcCommand(wait ? ["wait", runtime.address, "--json", "--timeout", seconds] : ["get", runtime.address, "--json"], process.cwd());
+    const ended = response?.ended === true || response?.state === "finished";
+    const state = ended ? "exited" : String(response?.status ?? (wait ? response?.reason : undefined) ?? "unknown");
+    runtime.state = state;
+    runtime.approval_required = state === "blocked";
+    await writeYaml(join(changeDir(changeId), "handoffs", `${taskId}.yaml`), task);
+    const change = await readChange(changeId);
+    record(change, "hc_probe", `${runtime.name}:${runtime.address}:${state}`);
+    await saveChange(change);
+    return console.log(`hc worker ${runtime.name} (${runtime.address}): ${state}${state === "blocked" ? `. A person is needed; inspect it with hc read ${runtime.address} --lines 0 before approving.` : ""}`);
+  }
+  if (task.runtime?.provider !== "herdr") fail(`Task ${taskId} has no running worker (manual handoff).`);
   if (!herdrEnabled()) fail("Herdr monitoring requires a Herdr-managed pane (HERDR_ENV=1).");
   const response = await herdrCommand(wait
     ? ["agent", "wait", task.runtime.agent_name, "--timeout", timeout]
@@ -743,7 +987,20 @@ async function commandApproveAgent(changeId: string, taskId: string, key: string
   if (!confirmed) fail("Agent approval requires --confirm after inspecting the Herdr prompt.");
   const taskPath = join(changeDir(changeId), "handoffs", `${taskId}.yaml`);
   const task = await readYaml<Task>(taskPath);
-  if (task.runtime?.provider !== "herdr") fail(`Task ${taskId} is not running through Herdr.`);
+  if (task.runtime?.provider === "hc") {
+    const runtime = task.runtime;
+    const current = await hcCommand(["get", runtime.address, "--json"], process.cwd());
+    if (current?.status !== "blocked") fail(`Worker ${runtime.address} is not currently blocked (${current?.status ?? current?.state ?? "unknown"}); refusing to send an approval key.`);
+    await hcCommand(["keys", runtime.address, key, "--json"], process.cwd());
+    runtime.approval_required = false;
+    runtime.state = "working";
+    await writeYaml(taskPath, task);
+    const change = await readChange(changeId);
+    record(change, "hc_permission_approved", `${runtime.name}:${runtime.address}:${key}`);
+    await saveChange(change);
+    return console.log(`Approved hc worker ${runtime.name} (${runtime.address}) with key ${key}.`);
+  }
+  if (task.runtime?.provider !== "herdr") fail(`Task ${taskId} has no running worker (manual handoff).`);
   if (!herdrEnabled()) fail("Herdr approval requires a Herdr-managed pane (HERDR_ENV=1).");
   const response = await herdrCommand(["agent", "get", task.runtime.agent_name], process.cwd());
   if (response?.result?.agent_status !== "blocked") fail("Agent is not currently blocked; refusing to send an approval key.");
@@ -916,6 +1173,17 @@ async function main(): Promise<void> {
   }
   if (command === "submit-plan") return commandSubmitPlan(args[0] ?? fail("submit-plan requires <change-id>."));
   if (command === "status") return commandStatus(args[0]);
+  if (command === "next") {
+    const changeId = args.find((value) => !value.startsWith("--"));
+    return commandNext(changeId, args.includes("--json"));
+  }
+  if (command === "brief") {
+    const eventsAt = args.indexOf("--events");
+    const count = eventsAt >= 0 ? Number(args[eventsAt + 1]) : 10;
+    if (!Number.isInteger(count) || count < 0) fail("--events must be a non-negative integer.");
+    const changeId = args.find((value, index) => !value.startsWith("--") && (eventsAt < 0 || index !== eventsAt + 1));
+    return commandBrief(changeId, count);
+  }
   if (command === "validate") return commandValidate(args[0]);
   if (command === "approve") return commandApprove(args[0] ?? fail("approve requires <change-id>."));
   if (command === "resolve") {

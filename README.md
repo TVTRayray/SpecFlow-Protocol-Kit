@@ -73,7 +73,7 @@ npm run build
 node dist/cli.js init /path/to/your-project
 ```
 
-当前命令覆盖 `init`、`new`、`add-spec`、`submit-plan`、`approve`、`resolve`、`status`、`validate`、`dispatch`、`dispatch-subagent`、`monitor`、`approve-agent`、`prompt`、`import-result`、`reopen-qa` 与 `archive`。默认 adapter 是 Manual Adapter：它生成可交给任意 Agent 的任务包和可复制提示词。将 role 路由到 `herdr` 时，运行在 Herdr pane 中的 CLI 会尝试自动创建兄弟 pane、唤起 Agent，并提供主动状态探查和显式权限审批；不在 Herdr 环境中则安全降级为 Manual Adapter。具体用法见 [快速上手](03-guides/quickstart.md)。
+当前命令覆盖 `init`、`new`、`add-spec`、`submit-plan`、`approve`、`resolve`、`status`、`brief`、`next`、`validate`、`dispatch`、`dispatch-subagent`、`monitor`、`approve-agent`、`prompt`、`import-result`、`reopen-qa` 与 `archive`。默认 adapter 是 Manual Adapter：它生成可交给任意 Agent 的任务包和可复制提示词。将 role 路由到 `hc` 时，dispatch 通过 herdr-core 在后台终端启动 Agent 并记录其地址；路由到旧版 `herdr` 时，运行在 Herdr pane 中的 CLI 会尝试自动创建兄弟 pane、唤起 Agent，并提供主动状态探查和显式权限审批；不在 Herdr 环境中则安全降级为 Manual Adapter。具体用法见 [快速上手](03-guides/quickstart.md)。
 
 归档批准前若发现已通过 QA 的 spec 仍需修复，operator 可运行 `specflow reopen-qa <change-id> --spec <spec-id> --reason "原因" --confirm`，保留旧 QA 记录并重新派发实现与复审；不会自动归档或重置修复次数。
 

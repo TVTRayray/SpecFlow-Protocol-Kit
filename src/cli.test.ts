@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import test from "node:test";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
@@ -574,6 +574,263 @@ test("reopens one passed spec with audit history, guards, and a new QA cycle", a
     assert.deepEqual(finished.specs[1], state.specs[1]);
     await writeFile(join(dir, "test_report.md"), "# Test Report\n\n## Commands\n\n- npm test\n\n## Results\n\n- passed\n");
     await run(project, "validate", "reopen-flow");
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+interface NextResult { change_id: string; state: string; actions: Array<{ kind: string; command?: string; spec_id?: string; task_id?: string; detail: string }> }
+
+async function next(project: string, changeId: string): Promise<NextResult> {
+  return JSON.parse(await run(project, "next", changeId, "--json")) as NextResult;
+}
+
+test("next walks the operator through plan, dispatch, wait, review and archive", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    await run(project, "new", "flow");
+    let result = await next(project, "flow");
+    assert.equal(result.actions[0]?.command, "specflow dispatch flow planner");
+    await run(project, "add-spec", "flow", "core", "Core");
+    await run(project, "add-spec", "flow", "ui", "UI", "--depends-on", "core");
+    assert.equal((await next(project, "flow")).actions[0]?.command, "specflow submit-plan flow");
+    await run(project, "submit-plan", "flow");
+    result = await next(project, "flow");
+    assert.deepEqual(result.actions.map((action) => [action.kind, action.command]), [["human", "specflow approve flow"]]);
+    await run(project, "approve", "flow");
+    assert.equal((await next(project, "flow")).actions[0]?.command, "specflow dispatch flow implementer --spec core");
+
+    const changeDir = join(project, ".specflow", "changes", "flow");
+    const handoffDir = join(changeDir, "handoffs");
+    await run(project, "dispatch", "flow", "implementer", "--spec", "core");
+    const task = parse(await readFile(join(handoffDir, (await readdir(handoffDir))[0]!), "utf8")) as { task_id: string; lease_id: string };
+    result = await next(project, "flow");
+    assert.deepEqual(result.actions.map((action) => [action.kind, action.task_id]), [["wait", task.task_id]]);
+    await writeFile(join(handoffDir, `${task.task_id}.result.yaml`), stringify({ task_id: task.task_id, lease_id: task.lease_id, outcome: "completed", evidence: { changed_files: ["src/core.ts"], test_results: ["npm test: passed"] } }));
+    await run(project, "import-result", "flow", task.task_id, join(handoffDir, `${task.task_id}.result.yaml`));
+    assert.equal((await next(project, "flow")).actions[0]?.command, "specflow dispatch flow reviewer --spec core");
+
+    const brief = await run(project, "brief", "flow");
+    assert.match(brief, /# flow\s+state: reviewing/);
+    assert.match(brief, /Specs \(0\/2 qa_passed\)/);
+    assert.match(brief, /ui\s+todo\s+deps: core/);
+    assert.match(brief, /implementation_completed\s+core/);
+    assert.match(brief, /\$ specflow dispatch flow reviewer --spec core/);
+
+    const state = parse(await readFile(join(changeDir, "state.yaml"), "utf8")) as { state: string; specs: Array<{ state: string }> };
+    for (const spec of state.specs) spec.state = "qa_passed";
+    state.state = "awaiting_archive_approval";
+    await writeFile(join(changeDir, "state.yaml"), stringify(state));
+    result = await next(project, "flow");
+    assert.deepEqual(result.actions.map((action) => [action.kind, action.command]), [["operator", "specflow validate flow"], ["human", "specflow archive flow"]]);
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("next and brief are read-only and report expired leases as the next dispatch would see them", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    await run(project, "new", "late");
+    await run(project, "add-spec", "late", "feature", "Feature");
+    await run(project, "submit-plan", "late");
+    await run(project, "approve", "late");
+    await run(project, "dispatch", "late", "implementer", "--spec", "feature");
+    const statePath = join(project, ".specflow", "changes", "late", "state.yaml");
+    const state = parse(await readFile(statePath, "utf8")) as { leases: Array<{ expires_at: string; task_id: string }> };
+    state.leases[0]!.expires_at = new Date(Date.now() - 5 * 60_000).toISOString();
+    await writeFile(statePath, stringify(state));
+    const before = await readFile(statePath, "utf8");
+    const indexBefore = await readFile(join(project, ".specflow", "state.yaml"), "utf8");
+
+    const result = await next(project, "late");
+    assert.equal(result.state, "ready");
+    assert.deepEqual(result.actions.map((action) => action.kind), ["operator", "dispatch"]);
+    assert.equal(result.actions[0]?.task_id, state.leases[0]!.task_id);
+    assert.match(result.actions[0]?.detail ?? "", /expired 5m ago/);
+    assert.equal(result.actions[1]?.command, "specflow dispatch late implementer --spec feature");
+    const brief = await run(project, "brief", "late", "--events", "2");
+    assert.match(brief, /EXPIRED 5m ago/);
+    assert.match(brief, /Recent events \(last 2 of \d+\)/);
+
+    assert.equal(await readFile(statePath, "utf8"), before);
+    assert.equal(await readFile(join(project, ".specflow", "state.yaml"), "utf8"), indexBefore);
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("next surfaces the pending human decision and respects max_parallel_workers", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    const configPath = join(project, ".specflow", "config.yaml");
+    const config = parse(await readFile(configPath, "utf8")) as { execution: { max_parallel_workers?: number; sequential_specs?: boolean } };
+    config.execution.max_parallel_workers = 1;
+    config.execution.sequential_specs = false;
+    await writeFile(configPath, stringify(config));
+    await run(project, "new", "pair");
+    await run(project, "add-spec", "pair", "a", "A");
+    await run(project, "add-spec", "pair", "b", "B");
+    await run(project, "submit-plan", "pair");
+    await run(project, "approve", "pair");
+    let result = await next(project, "pair");
+    assert.deepEqual(result.actions.map((action) => action.kind), ["dispatch", "wait"]);
+    assert.match(result.actions[1]?.detail ?? "", /1 more dispatch.*max_parallel_workers: 1/);
+
+    const handoffDir = join(project, ".specflow", "changes", "pair", "handoffs");
+    await run(project, "dispatch", "pair", "implementer", "--spec", "a");
+    const task = parse(await readFile(join(handoffDir, (await readdir(handoffDir))[0]!), "utf8")) as { task_id: string; lease_id: string };
+    const resultPath = join(project, "result.yaml");
+    await writeFile(resultPath, stringify({ task_id: task.task_id, lease_id: task.lease_id, outcome: "needs_decision", summary: "token conflict" }));
+    await run(project, "import-result", "pair", task.task_id, resultPath);
+    result = await next(project, "pair");
+    assert.equal(result.actions[0]?.kind, "human");
+    assert.match(result.actions[0]?.detail ?? "", /decision_required: token conflict \(resume_state: ready\)/);
+    assert.match(result.actions[0]?.command ?? "", /^specflow resolve pair /);
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("validates per-spec herdr args overrides", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    const configPath = join(project, ".specflow", "config.yaml");
+    const config = parse(await readFile(configPath, "utf8")) as any;
+    config.herdr = { ...(config.herdr ?? {}), args: { implementer: ["--model", "default"] }, spec_args: { hard: { implementer: ["--model", "strong"] } } };
+    await writeFile(configPath, stringify(config));
+    await run(project, "new", "per-spec", "--label", "x");
+    assert.match(await run(project, "status", "per-spec"), /per-spec/);
+    config.herdr.spec_args = { hard: { implementer: "--model strong" } };
+    await writeFile(configPath, stringify(config));
+    await assert.rejects(run(project, "status", "per-spec"), /herdr\.spec_args\.hard\.implementer must be a list of strings/);
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+async function fakeHc(project: string, script: string): Promise<{ env: NodeJS.ProcessEnv; calls: () => Promise<string[][]> }> {
+  const bin = join(project, "fake-bin");
+  const log = join(project, "hc-calls.jsonl");
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(bin, "hc"), `#!/usr/bin/env node\nconst fs = require("fs");\nconst args = process.argv.slice(2);\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");\n${script}\n`);
+  await chmod(join(bin, "hc"), 0o755);
+  return {
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    calls: async () => (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]),
+  };
+}
+
+async function runEnv(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]): Promise<string> {
+  const { stdout } = await execFile(process.execPath, [cli, ...args], { cwd, env });
+  return stdout;
+}
+
+async function hcProject(changeId: string): Promise<string> {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  await run(process.cwd(), "init", project);
+  const configPath = join(project, ".specflow", "config.yaml");
+  const config = parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
+  config.agents = { implementer: { adapter: "hc" }, reviewer: { adapter: "hc" } };
+  config.routing = { planner: "manual", implementer: "implementer", reviewer: "reviewer" };
+  config.hc = {
+    args: { implementer: ["--model", "claude-sonnet-5-5"] },
+    spec_args: { hard: { implementer: ["--model", "claude-opus-5-5"] } },
+    inherit_env: ["SF_TEST_PROXY", "SF_TEST_UNSET"],
+    labels: { space: "demo" },
+    prompt_append: { all: "先读 CLAUDE.md。", reviewer: "只读审查。" },
+  };
+  await writeFile(configPath, stringify(config));
+  await run(project, "new", changeId);
+  await run(project, "add-spec", changeId, "hard", "Hard slice");
+  await run(project, "submit-plan", changeId);
+  await run(project, "approve", changeId);
+  return project;
+}
+
+test("hc adapter launches a labelled worker with per-spec args, forwarded env and a report address", async () => {
+  const project = await hcProject("hc-flow");
+  try {
+    const hc = await fakeHc(project, `
+if (args[0] === "run") console.log(JSON.stringify({ address: "t9", name: args[args.indexOf("--name") + 1], state: "live" }));
+else if (args[0] === "get") console.log(JSON.stringify({ address: "t9", state: "live", status: "blocked" }));
+else console.log("{}");`);
+    const env: NodeJS.ProcessEnv = { ...hc.env, HC_TERMINAL_ID: "t5x", SF_TEST_PROXY: "http://proxy:1" };
+    delete env.SF_TEST_UNSET;
+    const output = await runEnv(project, env, "dispatch", "hc-flow", "implementer", "--spec", "hard");
+    assert.match(output, /worker: impl-hard-\w{5} \(t9, working\)/);
+
+    const [launch] = await hc.calls();
+    assert.equal(launch?.[0], "run");
+    assert.ok(launch?.includes("--outlive-parent"));
+    assert.ok(launch?.includes("specflow.spec=hard"));
+    assert.ok(launch?.includes("space=demo"));
+    const argv = launch!.slice(launch!.indexOf("--") + 1);
+    assert.deepEqual(argv.slice(0, 5), ["env", "SF_TEST_PROXY=http://proxy:1", "claude", "--model", "claude-opus-5-5"]);
+    assert.equal(argv.length, 6);
+    assert.match(argv[5]!, /^你正在执行 SpecFlow 工作单。角色：implementer/);
+    assert.match(argv[5]!, /先读 CLAUDE\.md。/);
+    assert.doesNotMatch(argv[5]!, /只读审查/);
+    assert.match(argv[5]!, /hc send t5x /);
+
+    const handoffDir = join(project, ".specflow", "changes", "hc-flow", "handoffs");
+    const taskFile = (await readdir(handoffDir))[0]!;
+    const task = parse(await readFile(join(handoffDir, taskFile), "utf8")) as { task_id: string; runtime: { provider: string; address: string; report_to: string } };
+    assert.deepEqual([task.runtime.provider, task.runtime.address, task.runtime.report_to], ["hc", "t9", "t5x"]);
+    assert.ok(launch?.includes(`specflow.task=${task.task_id}`));
+    assert.match(await run(project, "brief", "hc-flow"), /worker: impl-hard-\w{5} \(t9, working\)/);
+
+    await assert.rejects(() => runEnv(project, env, "approve-agent", "hc-flow", task.task_id), /--confirm/);
+    assert.match(await runEnv(project, env, "monitor", "hc-flow", task.task_id), /t9\): blocked/);
+    await runEnv(project, env, "approve-agent", "hc-flow", task.task_id, "--key", "enter", "--confirm");
+    const calls = await hc.calls();
+    assert.deepEqual(calls.at(-1), ["keys", "t9", "enter", "--json"]);
+    const state = parse(await readFile(join(project, ".specflow", "changes", "hc-flow", "state.yaml"), "utf8")) as { history: Array<{ event: string; detail?: string }> };
+    assert.match(state.history.find((event) => event.event === "hc_worker_started")?.detail ?? "", /claude --model claude-opus-5-5 -> t5x$/);
+    assert.ok(state.history.some((event) => event.event === "hc_permission_approved"));
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("hc adapter refuses to answer a worker that is not blocked, and falls back to a manual handoff when launch fails", async () => {
+  const project = await hcProject("hc-fallback");
+  try {
+    const failing = await fakeHc(project, `process.stderr.write("hc: core is not running\\n"); process.exit(1);`);
+    const output = await runEnv(project, failing.env, "dispatch", "hc-fallback", "implementer", "--spec", "hard");
+    assert.match(output, /Manual handoff: specflow prompt hc-fallback /);
+    const statePath = join(project, ".specflow", "changes", "hc-fallback", "state.yaml");
+    const state = parse(await readFile(statePath, "utf8")) as { state: string; leases: unknown[]; history: Array<{ event: string; detail?: string }> };
+    assert.equal(state.state, "implementing");
+    assert.equal(state.leases.length, 1);
+    assert.match(state.history.at(-1)?.detail ?? "", /hc launch failed: hc: core is not running/);
+
+    const handoffDir = join(project, ".specflow", "changes", "hc-fallback", "handoffs");
+    const taskPath = join(handoffDir, (await readdir(handoffDir))[0]!);
+    const task = parse(await readFile(taskPath, "utf8")) as Record<string, unknown> & { task_id: string };
+    task.runtime = { provider: "hc", address: "t9", name: "impl-hard-x", state: "working", command: ["claude"] };
+    await writeFile(taskPath, stringify(task));
+    const working = await fakeHc(project, `console.log(JSON.stringify({ address: "t9", state: "live", status: "working" }));`);
+    await assert.rejects(() => runEnv(project, working.env, "approve-agent", "hc-fallback", task.task_id, "--confirm"), /not currently blocked \(working\)/);
+    assert.ok(!(await working.calls()).some((call) => call[0] === "keys"));
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("rejects hc labels that would overwrite the runtime's own labels", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    const configPath = join(project, ".specflow", "config.yaml");
+    const config = parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
+    config.hc = { labels: { "specflow.task": "forged" } };
+    await writeFile(configPath, stringify(config));
+    await assert.rejects(() => run(project, "status"), /reserved specflow\. prefix/);
   } finally {
     await rm(project, { recursive: true, force: true });
   }

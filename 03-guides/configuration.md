@@ -12,7 +12,8 @@
 | `quality.test_commands` | 写入 Implementer 任务包的项目测试命令 | 填入项目实际可运行的命令 |
 | `quality.auto_repair` | 哪些 QA 结论可自动修复、最大次数 | 只处理普通缺陷，最多 2 次 |
 | `agents` / `routing` | 角色到 adapter 的映射 | Planner、Implementer、Reviewer 分离 |
-| `herdr` | Herdr pane、Agent kind 和启动超时 | 仅在 `HERDR_ENV=1` 时启用 |
+| `hc` | herdr-core（`hc`）worker 的启动命令、模型参数、标签与汇报地址 | 推荐的自动 adapter |
+| `herdr` | 旧版 Herdr pane、Agent kind 和启动超时 | 仅在 `HERDR_ENV=1` 时启用 |
 | `subagents` | 可派发者、角色、嵌套、并发、时长 | 默认禁止，深度最多 1 |
 
 ## 一个混合 Agent 配置
@@ -64,6 +65,8 @@ runtime 必须拒绝以下配置或执行行为：
 
 `execution.implementer_paths` 是 implementer 任务包的默认 `allowed_paths`（未配置时为 `src/**`、`tests/**`）；`add-spec --path <glob>` 可为单个 spec 指定范围并覆盖默认值。两种情况下 runtime 都会追加当前 change 目录。若 change 的 `design.md` / `ux-design.md` 已填写（不含模板占位符），implementer 与 reviewer 任务包会自动将其列入输入。
 
+`herdr.spec_args.<spec-id>.<role>` 可为单个 spec 覆盖该角色的 Agent 原生参数（例如难度更高的 slice 换用更强的 `--model`），优先于 `herdr.args.<role>`；实际使用的参数写入 change history（`herdr_agent_args`）。
+
 `execution.max_parallel_workers` 限制同一 change 的有效 lease 数量；`auto_start_next_ready_spec: true` 时，QA 通过后 runtime 会自动派发下一个已 ready 的 implementer。`routing.overrides` 可按 role 和 change label 选择特殊 adapter，命中规则及最终 route 会写入 history。
 
 当前 runtime 将 subagent 改为 `orchestrator_only`：仅编排器可派发配置允许的只读辅助任务。仍必须保持零 writable paths、深度不超过 1、有限时长，并禁止递归创建。使用 `specflow dispatch-subagent` 派发，结果只写入 handoff，不改变主 change 状态。
@@ -91,3 +94,34 @@ specflow approve-agent <change-id> <task-id> --key enter --confirm
 ```
 
 `--confirm` 是有意保留的人类审批门；SpecFlow 不会自动回答权限请求，也不会在未确认时向 Agent 注入按键。
+
+## hc adapter（herdr-core）
+
+将 role 的 adapter 设为 `hc` 后，`dispatch` 用 `hc run --bg` 在后台终端中直接启动交互式 Agent，任务提示词作为启动参数传入（不存在"会话未就绪导致首条消息丢失"的问题）：
+
+```yaml
+agents:
+  implementer: { adapter: hc }
+  reviewer: { adapter: hc }
+hc:
+  command: { implementer: [claude], reviewer: [claude] }   # 默认 [claude]；任务提示词追加为最后一个参数
+  args:
+    implementer: [--model, claude-sonnet-5-5]
+    reviewer: [--model, claude-sonnet-5-5]
+  spec_args:                                              # 按 spec 覆盖 args（例如难度更高的 slice 换模型）
+    wayland-platform: { implementer: [--model, claude-opus-5-5] }
+  inherit_env: [HTTPS_PROXY, https_proxy]                 # hc 终端从 core 环境启动，不继承调用方；经 env(1) 显式转发
+  labels: { space: searchis }                             # 附加标签；specflow.* 为 runtime 保留
+  prompt_append:                                          # 项目特定的追加指令
+    all: 先读 CLAUDE.md 与对应 contract。
+    reviewer: 只读审查，除 reviews/ 与 handoffs/ 结果外不改文件。
+  report_to: orchestrator                                 # 可选；默认是派发者的 $HC_TERMINAL_ID
+  outlive_parent: true                                    # 默认 true：主控会话重启时 worker 继续运行
+```
+
+- Worker 名为 `impl|rev|plan-<spec>-<task 后缀>`，并带 `specflow.change/task/role/spec` 标签，可用 `hc ls` 按任务找到它。
+- 提示词末尾要求 worker 完成或卡住时 `hc send <report_to>`；hc 也会在 worker blocked/error/exited 时通知其父终端。
+- 实际地址、名称与命令写入任务包 `runtime`（`provider: hc`）和 history（`hc_worker_started`），`specflow brief` 会显示。
+- `specflow monitor <change> <task> [--wait]` 读取 hc 的 Agent 状态；`approve-agent --confirm` 仅在 worker 确为 `blocked` 时用 `hc keys` 发送按键，仍是人工审批门。
+- `hc` 不可用或启动失败时记录 `adapter_fallback` 并降级为 Manual Adapter，lease 与状态不受影响。
+- `report_to` 写固定名称时，需要主控终端以该名称运行（例如 `hc run --name orchestrator -- claude`），这样重启主控后无需逐个通知 worker 新地址。
