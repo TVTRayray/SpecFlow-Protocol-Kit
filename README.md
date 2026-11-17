@@ -91,4 +91,4 @@ cd /path/to/your-project
 
 归档批准前若发现已通过 QA 的 spec 仍需修复，operator 可运行 `specflow reopen-qa <change-id> --spec <spec-id> --reason "原因" --confirm`，保留旧 QA 记录并重新派发实现与复审；不会自动归档或重置修复次数。
 
-`archive` 会把模板支持的 `ADDED / MODIFIED / REMOVED Requirements` 合并进同名 System Spec，生成同步报告并保留审计历史。归档前必须具备每个 spec 的 QA 报告和已填写的 `test_report.md`；视觉变更还必须完成 Design Conformance。重复新增、修改/删除不存在的 requirement 会拒绝归档，避免静默覆盖。
+`archive` 会把模板支持的 `ADDED / MODIFIED / REMOVED Requirements` 合并进各 spec 的 System Spec domain，生成同步报告并保留审计历史。spec 是实施切片，domain 是长期行为域：domain 默认等于 spec id，可用 `add-spec --domain <domain>` 或 `set-domain` 让多个 spec 合并进同一个 `system-specs/<domain>.md`（按计划顺序应用，后面的 spec 可以修改前面新增的 requirement）。`validate` 会预演这次合并。归档前必须具备每个 spec 的 QA 报告和已填写的 `test_report.md`；视觉变更还必须完成 Design Conformance。重复新增、修改/删除不存在的 requirement 会拒绝归档，避免静默覆盖。

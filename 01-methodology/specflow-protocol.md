@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `.specflow/system-specs/` | 当前已实现行为 | archive runtime |
 | `changes/<id>/proposal.md` | 为什么做、范围与非目标 | planner |
-| `changes/<id>/specs/` | 本次变更的 Delta Spec | planner；经控制的 implementer 更新 |
+| `changes/<id>/specs/` | 本次变更的 Delta Spec，每个 spec 一份；归档时合并进该 spec 的 System Spec domain（默认等于 spec id，可声明为共享 domain） | planner；经控制的 implementer 更新 |
 | `changes/<id>/tasks.md` | 可执行任务与完成状态 | planner、implementer |
 | `changes/<id>/reviews/` | QA 证据与结论 | reviewer |
 | `changes/<id>/state.yaml` | change 阶段、spec 状态、租约、尝试次数（见 [状态机](state-machine.md)） | runtime |
@@ -50,7 +50,7 @@ proposal → delta specs → design / tasks → implementation → QA → archiv
 
 ## 任务包与交接
 
-每次角色执行由 `handoffs/<task-id>.yaml` 描述，至少含：角色、目标 spec、输入文件、允许路径、预期产物、测试命令、租约 ID、下一步。adapter 只转换任务包，不改变其语义。
+每次角色执行由 `handoffs/<task-id>.yaml` 描述，至少含：角色、目标 spec、输入文件、允许路径、预期产物、测试命令、租约 ID、下一步。`context` 列出 change 之外的只读参考（项目根相对路径）：implementer、reviewer 与针对 spec 的 subagent 获得该 spec 所属 domain 的现有 System Spec（存在时），planner 获得整个 `system-specs/` 目录，用于核对 MODIFIED / REMOVED 指向的现有 requirement。adapter 只转换任务包，不改变其语义。
 
 执行者完成后写 `handoffs/<task-id>.result.yaml`：
 

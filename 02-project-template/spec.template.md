@@ -1,6 +1,7 @@
 # Delta Spec: <domain>
 
 > Change: `<change-id>`
+> Spec: `<spec-id>`，归档时合并到 `system-specs/<domain>.md`
 > Status: `draft`
 
 ## ADDED Requirements

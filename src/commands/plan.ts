@@ -52,19 +52,36 @@ export async function commandNew(changeId: string, prds: string[], labels: strin
   console.log(`Created change ${changeId} at ${relative(process.cwd(), dir)}`);
 }
 
-export async function commandAddSpec(changeId: string, specId: string, title: string, dependencies: string[], paths: string[]): Promise<void> {
+export async function commandAddSpec(changeId: string, specId: string, title: string, dependencies: string[], paths: string[], domain?: string): Promise<void> {
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(specId)) fail("spec-id must be lowercase kebab-case.");
+  if (domain !== undefined && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(domain)) fail("--domain must be a lowercase kebab-case System Spec domain.");
   const change = await readChange(changeId);
   if (change.phase !== "planning") fail(`Specs can only be added while planning (currently ${change.phase}).`);
   if (change.specs.some((spec) => spec.id === specId)) fail(`Spec ${specId} already exists.`);
   for (const dependency of dependencies) getSpec(change, dependency);
   const specPath = join(changeDir(changeId), "specs", `${specId}.md`);
   const specTemplate = await readFile(join(templatesDir, "spec.template.md"), "utf8");
-  await writeFile(specPath, specTemplate.replace("<domain>", specId).replace("<change-id>", changeId));
-  change.specs.push({ id: specId, title, state: "todo", depends_on: dependencies, ...(paths.length ? { paths } : {}), qa_attempts: 0, qa_report: null });
-  record(change, "spec_added", `${specId}${dependencies.length ? ` depends_on:${dependencies.join(",")}` : ""}${paths.length ? ` paths:${paths.join(",")}` : ""}`);
+  await writeFile(specPath, specTemplate.replaceAll("<domain>", domain ?? specId).replaceAll("<change-id>", changeId).replaceAll("<spec-id>", specId));
+  change.specs.push({ id: specId, title, state: "todo", depends_on: dependencies, ...(paths.length ? { paths } : {}), ...(domain && domain !== specId ? { domain } : {}), qa_attempts: 0, qa_report: null });
+  record(change, "spec_added", `${specId}${dependencies.length ? ` depends_on:${dependencies.join(",")}` : ""}${paths.length ? ` paths:${paths.join(",")}` : ""}${domain && domain !== specId ? ` domain:${domain}` : ""}`);
   await saveChange(change);
   console.log(`Added spec ${specId} to ${changeId}.`);
+}
+
+// Points a spec's Delta Spec at another System Spec domain. Domains only matter at archive, so this is allowed
+// until then; validate dry-runs the merge with the new domain.
+export async function commandSetDomain(changeId: string, specId: string, domain: string): Promise<void> {
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(domain)) fail("domain must be a lowercase kebab-case System Spec domain.");
+  const change = await readChange(changeId);
+  if (["archived", "cancelled"].includes(change.phase)) fail(`Cannot change a domain in phase ${change.phase}.`);
+  const spec = getSpec(change, specId);
+  const previous = spec.domain ?? spec.id;
+  if (previous === domain) fail(`Spec ${specId} already targets domain ${domain}.`);
+  if (domain === spec.id) delete spec.domain;
+  else spec.domain = domain;
+  record(change, "spec_domain_set", `${specId}: ${previous} -> ${domain}`);
+  await saveChange(change);
+  console.log(`Spec ${specId} now merges into system-specs/${domain}.md.`);
 }
 
 export async function commandAddPath(changeId: string, specId: string, paths: string[], reason: string, confirmed: boolean): Promise<void> {

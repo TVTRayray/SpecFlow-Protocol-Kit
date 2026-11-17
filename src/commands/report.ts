@@ -1,8 +1,7 @@
-import { readFile, readdir } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { describeChange } from "../state.js";
-import { hasDeltaRequirements, parseDelta } from "../artifacts.js";
-import { archiveArtifactErrors } from "./archive.js";
+import { describeChange, specDomain } from "../state.js";
+import { archiveArtifactErrors, planArchive } from "./archive.js";
 import { readConfig } from "../config.js";
 import { describeRuntime } from "../hc.js";
 import { liveOverdueLeases } from "../leases.js";
@@ -49,7 +48,7 @@ export async function commandBrief(changeId: string | undefined, eventCount: num
     lines.push("", `Specs (${passed}/${change.specs.length} qa_passed)`);
     const width = Math.max(0, ...change.specs.map((spec) => spec.id.length));
     for (const spec of change.specs) {
-      const extras = [spec.depends_on.length ? `deps: ${spec.depends_on.join(", ")}` : "", spec.qa_attempts ? `repairs: ${spec.qa_attempts}` : "", spec.qa_report ? `qa: ${spec.qa_report}` : ""].filter(Boolean).join("  ");
+      const extras = [specDomain(spec) !== spec.id ? `domain: ${specDomain(spec)}` : "", spec.depends_on.length ? `deps: ${spec.depends_on.join(", ")}` : "", spec.qa_attempts ? `repairs: ${spec.qa_attempts}` : "", spec.qa_report ? `qa: ${spec.qa_report}` : ""].filter(Boolean).join("  ");
       lines.push(`  ${spec.id.padEnd(width)}  ${spec.state.padEnd(12)}${extras ? `  ${extras}` : ""}`.trimEnd());
     }
     lines.push("", "Leases");
@@ -81,9 +80,8 @@ export async function commandValidate(changeId?: string): Promise<void> {
     const change = await readChange(id);
     if (!change.change_id || !change.phase || !Array.isArray(change.specs)) errors.push(`${id}: malformed state.yaml`);
     for (const spec of change.specs) for (const dependency of spec.depends_on) if (!change.specs.some((other) => other.id === dependency)) errors.push(`${id}/${spec.id}: missing dependency ${dependency}`);
-    for (const file of (await readdir(join(changeDir(id), "specs"))).filter((entry) => entry.endsWith(".md"))) {
-      if (!hasDeltaRequirements(parseDelta(await readFile(join(changeDir(id), "specs", file), "utf8")))) errors.push(`${id}/${file}: no recognized Delta Spec requirements; use ADDED, MODIFIED, or REMOVED Requirements sections`);
-    }
+    // Dry-run the archive merge, so a delta that cannot apply to its System Spec domain shows up before acceptance.
+    if (!["archived", "cancelled"].includes(change.phase)) errors.push(...(await planArchive(change, changeDir(id))).errors.map((error) => `${id}/${error}`));
     for (const spec of change.specs) if (spec.state === "implementing" && !change.leases.some((lease) => lease.spec_id === spec.id)) errors.push(`${id}/${spec.id}: implementing without a lease`);
     if (change.phase === "awaiting_plan_approval") for (const required of config.artifacts?.required_before_implementation ?? []) if (required === "delta_spec" ? !(await readdir(join(changeDir(id), "specs"))).length : !(await exists(join(changeDir(id), `${required}.md`)))) errors.push(`${id}: missing required artifact ${required}`);
     if (change.phase === "awaiting_archive_approval") errors.push(...(await archiveArtifactErrors(change, config, changeDir(id))).map((error) => `${id}: ${error}`));

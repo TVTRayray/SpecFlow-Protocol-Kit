@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { type Role, type SubagentRole } from "./state.js";
 import { commandArchive } from "./commands/archive.js";
 import { commandApproveAgent, commandDispatch, commandDispatchSubagent, commandImportResult, commandMonitor, commandPrompt, commandReopenQa } from "./commands/execute.js";
-import { commandAddPath, commandAddSpec, commandApprove, commandInit, commandNew, commandResolve, commandSubmitPlan } from "./commands/plan.js";
+import { commandAddPath, commandAddSpec, commandApprove, commandInit, commandNew, commandResolve, commandSetDomain, commandSubmitPlan } from "./commands/plan.js";
 import { commandBrief, commandNext, commandStatus, commandValidate } from "./commands/report.js";
 import { withChangeLock } from "./store.js";
 import { exists, fail, runtimeRoot } from "./util.js";
@@ -17,7 +17,8 @@ Usage:
   specflow version
   specflow init [path]
   specflow new <change-id> [--prd <path> ...] [--label <label> ...]
-  specflow add-spec <change-id> <spec-id> <title> [--depends-on <spec-id> ...] [--path <glob> ...]
+  specflow add-spec <change-id> <spec-id> <title> [--depends-on <spec-id> ...] [--path <glob> ...] [--domain <system-spec-domain>]
+  specflow set-domain <change-id> <spec-id> <system-spec-domain>
   specflow add-path <change-id> <spec-id> --path <glob> [--path <glob> ...] --reason <text> --confirm
   specflow submit-plan <change-id>
   specflow status [change-id]
@@ -37,7 +38,7 @@ Usage:
 }
 
 // Commands that read-modify-write a change hold its lock; read-only commands (status, brief, next, prompt) do not.
-const MUTATING = new Set(["add-spec", "add-path", "submit-plan", "approve", "resolve", "reopen-qa", "dispatch", "dispatch-subagent", "monitor", "approve-agent", "import-result", "archive"]);
+const MUTATING = new Set(["add-spec", "set-domain", "add-path", "submit-plan", "approve", "resolve", "reopen-qa", "dispatch", "dispatch-subagent", "monitor", "approve-agent", "import-result", "archive"]);
 
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
@@ -64,7 +65,12 @@ async function route(command: string | undefined, args: string[]): Promise<void>
     const [changeId, specId, title, ...rest] = args;
     const dependencies = rest.flatMap((value, index) => value === "--depends-on" ? [rest[index + 1]] : []).filter((value): value is string => Boolean(value));
     const paths = rest.flatMap((value, index) => value === "--path" ? [rest[index + 1]] : []).filter((value): value is string => Boolean(value));
-    return commandAddSpec(changeId ?? fail("add-spec requires <change-id>."), specId ?? fail("add-spec requires <spec-id>."), title ?? fail("add-spec requires <title>."), dependencies, paths);
+    const domainAt = rest.indexOf("--domain");
+    return commandAddSpec(changeId ?? fail("add-spec requires <change-id>."), specId ?? fail("add-spec requires <spec-id>."), title ?? fail("add-spec requires <title>."), dependencies, paths, domainAt >= 0 ? rest[domainAt + 1] ?? "" : undefined);
+  }
+  if (command === "set-domain") {
+    const [changeId, specId, domain] = args;
+    return commandSetDomain(changeId ?? fail("set-domain requires <change-id>."), specId ?? fail("set-domain requires <spec-id>."), domain ?? fail("set-domain requires <domain>."));
   }
   if (command === "add-path") {
     const [changeId, specId, ...rest] = args;

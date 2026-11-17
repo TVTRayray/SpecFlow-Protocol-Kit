@@ -98,7 +98,7 @@ test("runs an implementer and reviewer handoff through QA pass and archive", asy
     assert.equal(archivedState.phase, "archived");
     const archiveEvent = archivedState.history.at(-1);
     assert.equal(archiveEvent?.event, "archive_completed");
-    assert.equal(archiveEvent?.detail, "Merged 1 Delta Spec file(s).");
+    assert.equal(archiveEvent?.detail, "Merged 1 spec(s) into 1 System Spec domain(s): theme-toggle.");
     const projectState = parse(await readFile(join(project, ".specflow", "state.yaml"), "utf8")) as { active_changes: unknown[] };
     assert.deepEqual(projectState.active_changes, []);
     const systemSpec = await readFile(join(project, ".specflow", "system-specs", "theme-toggle.md"), "utf8");
@@ -1071,6 +1071,95 @@ test("parallel specs keep their own decisions; resolve targets one, and replanni
     await run(project, "submit-plan", "pair");
     await run(project, "approve", "pair");
     assert.deepEqual(await specState(), { a: "ready", b: "ready" });
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("specs merge into their declared System Spec domain, in plan order, and validate dry-runs the merge", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    const systemSpecs = join(project, ".specflow", "system-specs");
+    await writeFile(join(systemSpecs, "transport.md"), "# System Spec: transport\n\n## Requirements\n\n### Requirement: Retry\n\nThe system MUST retry twice.\n");
+    await run(project, "new", "sync");
+    const dir = join(project, ".specflow", "changes", "sync");
+    await run(project, "add-spec", "sync", "transport-rsync", "rsync", "--domain", "transport");
+    await run(project, "add-spec", "sync", "transport-ssh", "ssh", "--depends-on", "transport-rsync");
+    await run(project, "add-spec", "sync", "status", "Status");
+    assert.match(await readFile(join(dir, "specs", "transport-rsync.md"), "utf8"), /^# Delta Spec: transport\n[\s\S]*> Spec: `transport-rsync`，归档时合并到 `system-specs\/transport\.md`/);
+    await assert.rejects(() => run(project, "add-spec", "sync", "bad", "Bad", "--domain", "Not Valid"), /--domain must be a lowercase kebab-case/);
+    const delta = (body: string) => `# Delta Spec\n\n${body}`;
+    await writeFile(join(dir, "specs", "transport-rsync.md"), delta("## ADDED Requirements\n\n### Requirement: Rsync\n\nThe system MUST sync with rsync.\n"));
+    // The second spec modifies what the first adds; a removal of an unknown requirement must be reported.
+    await writeFile(join(dir, "specs", "transport-ssh.md"), delta("## MODIFIED Requirements\n\n### Requirement: Rsync\n\nThe system MUST sync with rsync over ssh.\n\n## REMOVED Requirements\n\n### Requirement: Telnet\n\nObsolete.\n"));
+    await writeFile(join(dir, "specs", "status.md"), delta("## ADDED Requirements\n\n### Requirement: Status\n\nThe system MUST report status.\n"));
+    await assert.rejects(() => run(project, "validate", "sync"), /sync\/transport-ssh -> transport-ssh: MODIFIED requirement does not exist: Rsync\n- sync\/transport-ssh -> transport-ssh: REMOVED requirement does not exist: Telnet/);
+
+    await run(project, "set-domain", "sync", "transport-ssh", "transport");
+    await assert.rejects(() => run(project, "validate", "sync"), /^(?![\s\S]*Rsync)[\s\S]*transport-ssh -> transport: REMOVED requirement does not exist: Telnet/);
+    await writeFile(join(dir, "specs", "transport-ssh.md"), delta("## MODIFIED Requirements\n\n### Requirement: Rsync\n\nThe system MUST sync with rsync over ssh.\n\n## REMOVED Requirements\n\n### Requirement: Retry\n\nReplaced by rsync.\n"));
+    await run(project, "validate", "sync");
+    assert.match(await run(project, "brief", "sync"), /transport-ssh\s+todo\s+domain: transport {2}deps: transport-rsync/);
+
+    await run(project, "submit-plan", "sync");
+    await run(project, "approve", "sync");
+    const state = parse(await readFile(join(dir, "state.yaml"), "utf8")) as any;
+    state.phase = "awaiting_archive_approval";
+    for (const spec of state.specs) {
+      spec.state = "qa_passed";
+      spec.qa_report = `reviews/${spec.id}.md`;
+      await writeFile(join(dir, "reviews", `${spec.id}.md`), "# QA Report\n\n## Verdict\n\n`pass`\n");
+    }
+    await writeFile(join(dir, "state.yaml"), stringify(state));
+    await writeFile(join(dir, "test_report.md"), "# Test Report\n\n## Commands\n\n- npm test\n\n## Results\n\n- passed\n");
+    assert.match(await run(project, "archive", "sync"), /merged into 2 System Spec domain\(s\): transport, status/);
+    assert.deepEqual((await readdir(systemSpecs)).sort(), ["status.md", "transport.md"]);
+    const transport = await readFile(join(systemSpecs, "transport.md"), "utf8");
+    assert.match(transport, /### Requirement: Rsync\n\nThe system MUST sync with rsync over ssh\./);
+    assert.doesNotMatch(transport, /Retry/);
+    const history = join(project, ".specflow", "history", (await readdir(join(project, ".specflow", "history")))[0]!);
+    assert.match(await readFile(join(history, "sync_report.md"), "utf8"), /## transport\n- ADDED Rsync \(transport-rsync\)\n- MODIFIED Rsync \(transport-ssh\)\n- REMOVED Retry \(transport-ssh\)/);
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("tasks reference the current System Spec of their domain read-only, and planners all System Specs", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    const configPath = join(project, ".specflow", "config.yaml");
+    await writeFile(configPath, (await readFile(configPath, "utf8")).replace("sequential_specs: true", "sequential_specs: false"));
+    await run(project, "new", "ctx");
+    const dir = join(project, ".specflow", "changes", "ctx");
+    await run(project, "dispatch", "ctx", "planner");
+    assert.equal((await taskOf(project, "ctx", "planner-") as { context?: string[] }).context, undefined);
+
+    await writeFile(join(project, ".specflow", "system-specs", "transport.md"), "# System Spec: transport\n\n## Requirements\n\n### Requirement: Retry\n\nThe system MUST retry.\n");
+    const state = parse(await readFile(join(dir, "state.yaml"), "utf8")) as any;
+    state.leases = [];
+    await writeFile(join(dir, "state.yaml"), stringify(state));
+    await run(project, "dispatch", "ctx", "planner");
+    const planner = await taskOf(project, "ctx", "planner-") as { task_id: string; context?: string[] };
+    assert.deepEqual(planner.context, [".specflow/system-specs/"]);
+    assert.match(await run(project, "prompt", "ctx", planner.task_id), /参考（只读，项目根相对路径）：\.specflow\/system-specs\/。/);
+    const cleared = parse(await readFile(join(dir, "state.yaml"), "utf8")) as any;
+    cleared.leases = [];
+    await writeFile(join(dir, "state.yaml"), stringify(cleared));
+
+    await run(project, "add-spec", "ctx", "rsync", "Rsync", "--domain", "transport");
+    await run(project, "add-spec", "ctx", "status", "Status");
+    for (const spec of ["rsync", "status"]) await writeFile(join(dir, "specs", `${spec}.md`), `# Delta Spec\n\n## ADDED Requirements\n\n### Requirement: ${spec}\n\nThe system MUST ${spec}.\n`);
+    await run(project, "submit-plan", "ctx");
+    await run(project, "approve", "ctx");
+    await run(project, "dispatch", "ctx", "implementer", "--spec", "rsync");
+    const rsync = await taskOf(project, "ctx", "implementer-") as { context?: string[] };
+    assert.deepEqual(rsync.context, [".specflow/system-specs/transport.md"]);
+    await run(project, "dispatch", "ctx", "implementer", "--spec", "status");
+    const handoffs = (await readdir(join(dir, "handoffs"))).filter((file) => file.startsWith("implementer-"));
+    const status = (await Promise.all(handoffs.map(async (file) => parse(await readFile(join(dir, "handoffs", file), "utf8")) as { target_spec: string; context?: string[] }))).find((task) => task.target_spec === "status");
+    assert.equal(status?.context, undefined);
   } finally {
     await rm(project, { recursive: true, force: true });
   }

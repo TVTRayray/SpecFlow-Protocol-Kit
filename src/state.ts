@@ -15,6 +15,8 @@ export interface SpecItem {
   state: SpecState;
   depends_on: string[];
   paths?: string[];
+  // The System Spec domain this spec's Delta Spec merges into at archive; defaults to the spec id.
+  domain?: string;
   qa_attempts: number;
   qa_report?: string | null;
   // Where a held spec continues when a human resolves it with "previous".
@@ -87,6 +89,10 @@ export function getSpec(change: Change, specId: string): SpecItem {
   const spec = change.specs.find((item) => item.id === specId);
   if (!spec) throw new Error(`Unknown spec ${specId} in change ${change.change_id}`);
   return spec;
+}
+
+export function specDomain(spec: SpecItem): string {
+  return spec.domain ?? spec.id;
 }
 
 export function setPhase(change: Change, to: Phase): void {

@@ -1,13 +1,16 @@
+# Written by the runtime; see 01-methodology/state-machine.md. Agents never edit it.
 change_id: <change-id>
-state: draft
+phase: planning # planning | awaiting_plan_approval | executing | awaiting_archive_approval | archived | cancelled
+# hold: { kind: decision_required, reason: <text> } # only for a pause that belongs to no spec
 created_at: <ISO-8601>
 updated_at: <ISO-8601>
 
 specs:
   - id: spec-01
     title: <title>
-    state: todo
+    state: todo # todo | ready | implementing | reviewing | repairing | qa_passed | decision_required | blocked
     depends_on: []
+    # domain: <system-spec-domain> # where the Delta Spec merges at archive; defaults to the spec id
     qa_attempts: 0
     qa_report: null
 

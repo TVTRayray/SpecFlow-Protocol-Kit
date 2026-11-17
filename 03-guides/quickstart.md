@@ -135,7 +135,7 @@ node /path/to/specflow-protocol-kit/dist/cli.js dispatch-subagent add-team-permi
 node /path/to/specflow-protocol-kit/dist/cli.js prompt add-team-permissions <subagent-task-id>
 ```
 
-Subagent 只能读取输入工件并返回分析结果，不改变主 change 状态。v0.1 会将每个 Delta Spec 中模板支持的 `ADDED / MODIFIED / REMOVED Requirements` 合并到同名的 `.specflow/system-specs/<domain>.md`，生成 `sync_report`，再把完整 change 移到 `.specflow/history/`。若新增重复 requirement，或修改/删除不存在的 requirement，归档会失败且不移动 change；`sync_report` 是归档产物，不是归档前置条件。
+Subagent 只能读取输入工件并返回分析结果，不改变主 change 状态。每个 spec 的 Delta Spec（`specs/<spec-id>.md`）中模板支持的 `ADDED / MODIFIED / REMOVED Requirements` 会合并到该 spec 的 domain，即 `.specflow/system-specs/<domain>.md`；domain 默认等于 spec id，规划时用 `add-spec ... --domain <domain>`（或之后 `set-domain <change> <spec> <domain>`）把同一行为域的多个切片合并到一处。同一 domain 的 spec 按计划顺序应用。归档生成 `sync_report`（每条变化注明来源 spec），再把完整 change 移到 `.specflow/history/`。若新增重复 requirement，或修改/删除不存在的 requirement，归档会失败且不移动 change；`validate` 在任何阶段都会预演这次合并，提前报告这些冲突。`sync_report` 是归档产物，不是归档前置条件。
 
 ## 用户真正需要处理的事
 

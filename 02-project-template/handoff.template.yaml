@@ -9,6 +9,8 @@ inputs:
   - proposal.md
   - specs/<domain>.md
   - tasks.md
+context: # read-only references outside the change, relative to the project root
+  - .specflow/system-specs/<domain>.md
 allowed_paths:
   - src/**
   - tests/**
