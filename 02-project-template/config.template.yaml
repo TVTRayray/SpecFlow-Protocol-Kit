@@ -23,13 +23,19 @@ execution:
   max_active_changes: 1
   max_parallel_workers: 2
   auto_start_next_ready_spec: true
-  lease_minutes: 45
+  lease_minutes: 45 # hc workers: renewed while the worker is alive; manual handoffs: a hard deadline
   runtime_mode: managed # managed | operator (human runs the runtime checklist)
   # Default implementer write scope; `add-spec --path <glob>` overrides it per spec.
   # The change folder (.specflow/changes/<id>/**) is always appended.
   implementer_paths:
     - src/**
     - tests/**
+  # Generated files a task may change only together with an in-scope source, e.g.
+  #   - { path: Cargo.lock, when_changed: ["**/Cargo.toml"] }
+  # import-result still refuses every other file outside the task's allowed_paths.
+  derived_paths: []
+  # Tool-local files that are never project changes, e.g. [.claude/settings.local.json]
+  scope_exempt: []
 
 quality:
   qa_required: true
@@ -54,8 +60,9 @@ agents:
   implementer: { adapter: manual }
   reviewer: { adapter: manual }
 
-# Set an agent adapter to `hc` to launch it with herdr-core (`hc run --bg`) in a background
-# terminal; the task prompt is the launch argument. Failures fall back to the manual handoff.
+# Adapters: manual | hc. Set an agent adapter to `hc` to launch it with herdr-core (`hc run --bg`) in a background
+# terminal; the task prompt is the launch argument. A failed launch dispatches nothing
+# unless `dispatch --allow-fallback` is given, which hands the task over manually instead.
 # See docs/03-guides/configuration.md (hc adapter) for every field.
 hc:
   command: {} # per role, default [claude]; the task prompt is appended as the last argument
@@ -66,21 +73,6 @@ hc:
   labels: {} # extra terminal labels; specflow.* is reserved
   prompt_append: {} # e.g. { all: "先读 CLAUDE.md。", reviewer: "只读审查。" }
   # report_to: orchestrator # fixed name of the orchestrator terminal; default: the dispatcher's $HC_TERMINAL_ID
-
-# Legacy: set an agent adapter to `herdr` to launch it in a sibling Herdr pane when
-# HERDR_ENV=1; outside Herdr SpecFlow falls back to the manual handoff.
-herdr:
-  kind:
-    planner: codex
-    implementer: codex
-    reviewer: codex
-  # Native agent arguments passed after `--` to `herdr agent start`, per role.
-  args: {} # e.g. { implementer: [--permission-mode, auto] }
-  # Variables copied from the dispatching process into new worker panes (Herdr panes
-  # otherwise start from the server environment), e.g. [HTTP_PROXY, HTTPS_PROXY, NO_PROXY].
-  inherit_env: []
-  direction: right
-  start_timeout_ms: 30000
 
 routing:
   planner: planner

@@ -11,12 +11,13 @@
 | `execution` | 串/并行、活跃 change、lease 时长、runtime 模式与 implementer 默认可写路径 | 一个活跃 change、spec 串行；其余 worker 仅可为只读辅助任务 |
 | `quality.test_commands` | 写入 Implementer 任务包的项目测试命令 | 填入项目实际可运行的命令 |
 | `quality.auto_repair` | 哪些 QA 结论可自动修复、最大次数 | 只处理普通缺陷，最多 2 次 |
-| `agents` / `routing` | 角色到 adapter 的映射 | Planner、Implementer、Reviewer 分离 |
-| `hc` | herdr-core（`hc`）worker 的启动命令、模型参数、标签与汇报地址 | 推荐的自动 adapter |
-| `herdr` | 旧版 Herdr pane、Agent kind 和启动超时 | 仅在 `HERDR_ENV=1` 时启用 |
+| `agents` / `routing` | 角色到 adapter（`manual` 或 `hc`）的映射 | Planner、Implementer、Reviewer 分离 |
+| `hc` | herdr-core（`hc`）worker 的启动命令、模型参数、标签与汇报地址 | 唯一的自动 adapter |
 | `subagents` | 可派发者、角色、嵌套、并发、时长 | 默认禁止，深度最多 1 |
 
 ## 一个混合 Agent 配置
+
+adapter 只有 `manual` 与 `hc` 两种；`agents.<name>.adapter` 写其他值、或 route 既不是 agents 条目也不是 adapter 名时，配置校验直接报错。要用不同工具，通过 `hc.command` 按 role 指定启动命令：
 
 ```yaml
 execution:
@@ -24,23 +25,18 @@ execution:
   max_parallel_workers: 2
 
 agents:
-  claude: { adapter: claude-code }
-  codex: { adapter: codex }
-  cursor: { adapter: cursor }
+  auto: { adapter: hc }
+  human: { adapter: manual }
 routing:
-  planner: claude
-  implementer: codex
-  reviewer: cursor
+  planner: human            # 规划由人在自己的会话里完成，粘贴 specflow prompt 的输出
+  implementer: auto
+  reviewer: auto
   overrides:
-    - { role: reviewer, label: security, route: claude }
+    - { role: reviewer, label: security, route: human }   # 安全相关 change 的 QA 由人工交接
 
-# 创建 change 时可附加 --label security；覆盖规则按文件顺序取第一条匹配项。
-# 将某个 role 的 adapter 改成 herdr，即可在 Herdr 中自动唤起 Agent。
-# 不在 Herdr pane 中运行时会安全降级为 Manual Adapter。
-herdr:
-  kind: { planner: codex, implementer: codex, reviewer: codex }
-  direction: right
-  start_timeout_ms: 30000
+hc:
+  command: { implementer: [codex], reviewer: [claude] }
+  args: { reviewer: [--model, claude-sonnet-5-5] }
 
 quality:
   auto_repair:
@@ -50,6 +46,8 @@ quality:
     escalate_for: [ambiguous_requirement, architecture_decision, security_risk]
 ```
 
+创建 change 时可附加 `--label security`；覆盖规则按文件顺序取第一条匹配项，命中的 route 写入 history。
+
 ## 不可降级的不变量
 
 runtime 必须拒绝以下配置或执行行为：
@@ -58,42 +56,48 @@ runtime 必须拒绝以下配置或执行行为：
 - Implementer 自行声明 QA 通过或归档；
 - 没有 QA 证据就满足要求 QA 的归档条件；
 - 子代理超过允许深度，或子代理再次派生任务；
-- 超出任务允许路径的写入；
+- 超出任务允许路径的写入（`import-result` 校验，见下文“写入范围”）；
+- QA 报告的 Verdict 与 result 的 `verdict` 不一致；
 - 在 `decision_required` 状态绕过人工批准继续执行。
 
 这些规则保护的是协议可信度，不属于用户偏好。
 
-`execution.implementer_paths` 是 implementer 任务包的默认 `allowed_paths`（未配置时为 `src/**`、`tests/**`）；`add-spec --path <glob>` 可为单个 spec 指定范围并覆盖默认值。两种情况下 runtime 都会追加当前 change 目录。若 change 的 `design.md` / `ux-design.md` 已填写（不含模板占位符），implementer 与 reviewer 任务包会自动将其列入输入。
+## 写入范围
 
-`herdr.spec_args.<spec-id>.<role>` 可为单个 spec 覆盖该角色的 Agent 原生参数（例如难度更高的 slice 换用更强的 `--model`），优先于 `herdr.args.<role>`；实际使用的参数写入 change history（`herdr_agent_args`）。
+`execution.implementer_paths` 是 implementer 任务包的默认 `allowed_paths`（未配置时为 `src/**`、`tests/**`）；`add-spec --path <glob>` 可为单个 spec 指定范围并覆盖默认值。runtime 总会追加当前 change 目录；reviewer 与 planner 只能写 change 目录。
 
-`execution.max_parallel_workers` 限制同一 change 的有效 lease 数量；`auto_start_next_ready_spec: true` 时，QA 通过后 runtime 会自动派发下一个已 ready 的 implementer。`routing.overrides` 可按 role 和 change label 选择特殊 adapter，命中规则及最终 route 会写入 history。
+`dispatch` 记录 git 基线（HEAD，以及当时已有改动文件的内容哈希）；`import-result` 找出任务自派发以来**内容发生变化**的文件，逐个判定：
+
+| 判定 | 条件 |
+|---|---|
+| 允许 | 匹配任务 `allowed_paths`、change 目录、`.specflow/state.yaml` |
+| 派生 | 匹配 `execution.derived_paths[].path`，且同一任务也改了匹配 `when_changed`、并在范围内的源文件 |
+| 豁免 | 匹配 `execution.scope_exempt`（工具本地文件，如 `.claude/settings.local.json`） |
+| 他人 | 匹配同一 change 另一个有效任务的 `allowed_paths`（共用工作区的并行 worker），在那个任务导入时检查 |
+| 越界 | 其余全部：拒绝导入并列出文件 |
+
+```yaml
+execution:
+  derived_paths:
+    - { path: Cargo.lock, when_changed: ["**/Cargo.toml"] }
+  scope_exempt: [.claude/settings.local.json]
+```
+
+派发前已存在的改动、编排者在任务运行期间的提交（内容未变）都不计入。越界时：恢复这些文件，或由人批准 `specflow add-path <change> <spec> --path '<glob>' --reason "..." --confirm`（spec 有运行中的任务时，该任务的 `allowed_paths` 一并扩大），然后重新导入。派生文件的**内容**是否合理（例如是否引入新包）仍由编排者检查。非 git 工作区无法校验，history 记录 `scope_unchecked`，导入时输出警告。
+
+glob 规则：`**` 跨目录，`*` 与 `?` 不跨 `/`；不含通配符的路径同时覆盖其子树。
+
+## 其他执行项
+
+若 change 的 `design.md` / `ux-design.md` 与创建时的模板不同（即已填写），implementer 与 reviewer 任务包会自动将其列入输入。
+
+`execution.max_parallel_workers` 限制同一 change 的有效 lease 数量；`auto_start_next_ready_spec: true` 时，QA 通过后 runtime 会自动派发下一个已 ready 的 implementer（这次派发失败不影响导入，命令输出警告与要手动运行的 dispatch 命令）。
+
+`execution.lease_minutes` 对 hc worker 是**无人观察时的期限**：lease 到期时若 hc 报告 worker 仍在运行，runtime 在下一次写操作中续期（history 记录 `lease_renewed`），`brief` 显示 `worker alive`；worker 退出或终端消失后才按时间回收。manual 交接没有可观察的 worker，到期即回收。
 
 当前 runtime 将 subagent 改为 `orchestrator_only`：仅编排器可派发配置允许的只读辅助任务。仍必须保持零 writable paths、深度不超过 1、有限时长，并禁止递归创建。使用 `specflow dispatch-subagent` 派发，结果只写入 handoff，不改变主 change 状态。
 
-## Herdr 主动探查与权限审批
-
-当 role 的 adapter 为 `herdr` 时，runtime 会在当前 Herdr pane 的兄弟 pane 中启动 Agent，并发送统一任务提示词。若 Herdr 未检测到可用环境（`HERDR_ENV != 1`），自动降级为人工交接，不改变任务状态。
-
-Herdr 对后台会话可能懒加载，因此 runtime 提供主动探查：
-
-```bash
-specflow monitor <change-id> <task-id>
-```
-
-该命令读取 Agent 的实时状态并写入 handoff/runtime 和 change history。需要等待 Agent 进入稳定状态时，在 Herdr 中使用 `herdr agent wait`，再运行 `monitor` 更新审计记录。
-
-`herdr.args.<role>` 可为该角色的 Agent 传入原生启动参数（追加在 `herdr agent start ... --` 之后），例如为 Claude worker 指定 `[--permission-mode, auto]`，减少权限弹窗导致的 `blocked`。必须是字符串列表。
-
-Herdr pane 从 server 环境启动，不会继承派发进程（如在 Claude Code 中运行的 orchestrator）的环境变量。`herdr.inherit_env` 列出的变量若在派发进程中存在，会通过 `pane split --env` 传给 worker pane。典型用途是代理：`[HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY, http_proxy, https_proxy, all_proxy, no_proxy]`。
-
-如果状态为 `blocked`，先使用 `herdr agent read <agent-name>` 检查具体权限请求或问题。确认请求安全且在任务允许范围内后，显式批准：
-
-```bash
-specflow approve-agent <change-id> <task-id> --key enter --confirm
-```
-
-`--confirm` 是有意保留的人类审批门；SpecFlow 不会自动回答权限请求，也不会在未确认时向 Agent 注入按键。
+同一 change 的写命令（dispatch、import-result、monitor、add-path 等）通过 `.specflow/changes/.<change-id>.lock` 串行执行，状态文件以先写临时文件再重命名的方式原子更新；编排者并行调用多条命令不会丢失彼此的写入。
 
 ## hc adapter（herdr-core）
 
@@ -122,6 +126,7 @@ hc:
 - Worker 名为 `impl|rev|plan-<spec>-<task 后缀>`，并带 `specflow.change/task/role/spec` 标签，可用 `hc ls` 按任务找到它。
 - 提示词末尾要求 worker 完成或卡住时 `hc send <report_to>`；hc 也会在 worker blocked/error/exited 时通知其父终端。
 - 实际地址、名称与命令写入任务包 `runtime`（`provider: hc`）和 history（`hc_worker_started`），`specflow brief` 会显示。
-- `specflow monitor <change> <task> [--wait]` 读取 hc 的 Agent 状态；`approve-agent --confirm` 仅在 worker 确为 `blocked` 时用 `hc keys` 发送按键，仍是人工审批门。
-- `hc` 不可用或启动失败时记录 `adapter_fallback` 并降级为 Manual Adapter，lease 与状态不受影响。
+- `specflow monitor <change> <task> [--wait]` 读取 hc 的 Agent 状态；`approve-agent --confirm` 仅在 worker 确为 `blocked` 时用 `hc keys` 发送按键，仍是人工审批门。检查对话框用 `hc read <address> --lines 0`。
+- `hc` 不可用或启动失败时，`dispatch` 报错退出，不建 lease、不留任务包；确认要人工交接时加 `--allow-fallback`，此时记录 `adapter_fallback` 并输出 Manual handoff 提示。
+- `herdr` adapter 已移除：配置中残留 `herdr:` 段或 `adapter: herdr` 会在校验时报错，并提示改用 `hc`。
 - `report_to` 写固定名称时，需要主控终端以该名称运行（例如 `hc run --name orchestrator -- claude`），这样重启主控后无需逐个通知 worker 新地址。

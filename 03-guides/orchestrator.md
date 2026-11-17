@@ -47,8 +47,8 @@ D=.specflow/changes/$C
 | 类型 | 动作 |
 |---|---|
 | `dispatch` | 派发（§4）。若项目规定"QA 通过后先提交"，确认上一个 spec 已提交再派发 |
-| `wait` | 有 worker 在跑：确认 `brief` 中该 worker 仍存活（`hc get <t>`），然后结束本轮 |
-| `operator` | 你检查后执行：过期 lease → 看旧 worker 是否其实已完成，有结果就先导入；`submit-plan`/`validate` → 先检查工件 |
+| `wait` | 有 worker 在跑，结束本轮。hc worker 存活时 lease 自动续期（`brief` 显示 `worker alive`），不需要你处理 |
+| `operator` | 你检查后执行：过期 lease（worker 已退出或终端消失）→ 看旧 worker 是否其实已完成，有结果就先导入；`submit-plan`/`validate` → 先检查工件 |
 | `human` | 升级给人（§6），结束本轮 |
 | `anomaly` | 不要自行修状态；把 `brief` 输出和 history 证据交给人 |
 
@@ -57,7 +57,7 @@ D=.specflow/changes/$C
 ## 4. 派发
 
 1. 运行 `$SF dispatch ...`。adapter 为 `hc` 时输出含 `worker: <name> (<t>, working)`：worker 已带任务启动，标签 `specflow.task=<T>`。
-2. 输出含 `Manual handoff` 或 history 出现 `adapter_fallback`：说明 hc 启动失败。读失败原因（`$SF brief`），能确定是瞬时问题（core 未运行等）就告诉人，不要自己拼 `hc run` 绕过 runtime。
+2. 命令报 `hc launch failed ... Nothing was dispatched`：没有建 lease，状态不变。把失败原因告诉人（core 未运行等），修好后重新 dispatch。不要自己拼 `hc run` 绕过 runtime；只有人明确要求人工交接时才用 `--allow-fallback`。
 3. 可选：`hc read <t> --lines 0` 确认 worker 已开始（卡在信任/权限对话框时通知人）。
 4. 向人报告一行：`dispatched <role> <spec> task=<T> worker=<t>`，结束本轮。
 
@@ -79,12 +79,13 @@ D=.specflow/changes/$C
 ### 报告完成 / exited / 静默停住
 
 1. `$D/handoffs/<T>.result.yaml` 不存在：读 worker 输出。只是忘写 → `hc send <t>` 提醒一次；在提问或第二次仍无结果 → 升级。
-2. **导入前检查**（任一项不通过就不导入，升级）：
-   - result 的 `task_id`、`lease_id` 与任务包一致。
-   - implementer：`git status --porcelain --untracked-files=all` 的所有改动路径都匹配任务包 `allowed_paths`（`$D/**` 与 `.specflow/state.yaml` 总是允许）。越界但合理时问人是否 `add-path`。
-   - reviewer：`$D/reviews/<T>.md` 已填写（Verdict、Findings，视觉变更含 Design Conformance）；reviewer 不得改动 `$D/**` 以外的文件。
-3. 导入：`$SF import-result $C <T> $D/handoffs/<T>.result.yaml`。
-4. **仅在导入成功后**清理：`hc kill <t> && hc rm <t>`（与导入用 `&&` 串联）。导入被拒时保留终端，`hc send <t>` 让同一 worker 按拒绝原因补全。
+2. 导入：`$SF import-result $C <T> $D/handoffs/<T>.result.yaml`。runtime 自动校验 `task_id`/`lease_id`、**写入范围**（任务自派发以来改动的文件必须在 `allowed_paths`、`derived_paths` 或 `scope_exempt` 内）、reviewer 报告的 Verdict 与 result 一致，以及视觉变更的 Design Conformance。你只需补充判断 runtime 无法判断的内容：
+   - reviewer 报告的 Findings 是否实质填写（不只是模板）；
+   - 派生文件的内容是否合理（例如 lockfile 是否引入新包），以项目长期授权为准。
+3. 导入被拒时按原因处理，保留终端：
+   - 列出越界文件：不合理的改动 → `hc send <t>` 让 worker 恢复它们；合理但遗漏的范围 → 问人是否 `add-path`（有运行中的任务也可以加，会同时扩大该任务），批准后重新导入。不要自己 `git checkout` 恢复 worker 的改动。
+   - 其他缺失（报告未填、Verdict 不一致等）→ `hc send <t>` 让同一 worker 按拒绝原因补全。
+4. **仅在导入成功后**清理：`hc kill <t> && hc rm <t>`（与导入用 `&&` 串联）。导入输出 `auto-dispatch ... failed` 只是下一个 spec 未派发，导入本身已成功，照常清理后按 §4 派发。
 5. 按新状态继续主循环；每个 spec 到达 `qa_passed`、`repair`、`decision_required` 时给人一行里程碑消息。
 
 ## 6. 升级
@@ -132,5 +133,7 @@ hc run --keep --name orchestrator --label herdr.space=<space-id> --label herdr.t
 ```
 
 ### 8.3 lease 在、worker 不在
+
+hc worker 存活时 lease 会续期；lease 过期说明 worker 已退出或终端消失。
 
 先看 worktree 是否有未提交的改动，再向人报告。由人决定等待 lease 过期后重新派发（新 worker 先盘点已有改动再续作），不要重复派发。

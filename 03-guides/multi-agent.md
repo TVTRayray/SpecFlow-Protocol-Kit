@@ -4,27 +4,27 @@
 
 可以让不同工具分别承担 Planner、Implementer 和 Reviewer。工具选择不会改变工件格式、状态机或权限；唯一状态源永远在 `.specflow/`。
 
+adapter 只有两种：`hc`（runtime 在 herdr-core 后台终端中启动工具）与 `manual`（生成提示词，由人粘贴到任意工具，例如 Cursor）。工具本身由 `hc.command` 按 role 决定：
+
 ```yaml
 agents:
-  claude: { adapter: claude-code }
-  codex: { adapter: codex }
-  cursor: { adapter: cursor }
+  auto: { adapter: hc }
+  human: { adapter: manual }
 routing:
-  planner: claude
-  implementer: codex
-  reviewer: cursor
+  planner: human
+  implementer: auto
+  reviewer: auto
+hc:
+  command: { implementer: [codex], reviewer: [claude] }
 ```
 
-也可按标签覆盖路由：例如 Rust/backend 变更交给 Codex，UI 变更交给 Cursor。每一次路由决定都应写进 change 的 history。
-
-规则按书写顺序匹配，首条命中的 `overrides` 生效：
+也可按标签覆盖路由，例如 UI 变更的 implementer 改为人工交接到 Cursor。规则按书写顺序匹配，首条命中的 `overrides` 生效，最终 route 写进 change 的 history：
 
 ```yaml
 routing:
-  implementer: codex
+  implementer: auto
   overrides:
-    - when: { change_labels: [ui] }
-      use: { implementer: cursor, reviewer: claude }
+    - { role: implementer, label: ui, route: human }
 ```
 
 ## 三种交接模式
@@ -32,14 +32,14 @@ routing:
 | 模式 | 行为 | 适合场景 |
 | --- | --- | --- |
 | 手动 | `operator_runtime` 生成 `handoffs/<task-id>.yaml` 和平台提示词；用户在目标工具执行后导入 `<task-id>.result.yaml` | 首个版本、任意工具 |
-| 半自动 | 用户选择 adapter，runtime 准备上下文与启动命令 | 具备 CLI/命令集成 |
-| 全自动 | adapter 启动工具、收集 result 并回传 runtime | 集成稳定且权限可控 |
+| 自动（`hc`） | runtime 在后台终端启动工具并传入任务提示词；worker 写 result 后 `hc send` 通知编排者 | 有 CLI 的 Agent 工具 |
 
-不能证明满足权限和结果回传约束的 adapter 必须降级为手动模式。
+hc 启动失败时 dispatch 报错、不派发；只有显式 `--allow-fallback` 才改为手动交接。
 
 ## 防止跨工具冲突
 
-- 同一 spec 同时只有一个可写 lease；换工具前必须交还或等待 lease 过期。
+- 同一 spec 同时只有一个可写 lease；换工具前必须交还或等待 lease 过期（hc worker 仍存活时 lease 会续期）。
+- 并行 worker 共用工作区时，`import-result` 把落在另一个有效任务范围内的改动记为“他人”，在那个任务导入时再检查；两个并行 spec 的 `allowed_paths` 不应重叠。
 - Reviewer 不能修改业务代码；其结论以 `reviews/` 中的结构化报告提交。
 - Agent 完成工作不等于状态推进；runtime 验证 result 和前置工件后才推进。
 - 并行 change 若修改同一 System Spec domain，归档时必须串行并检查冲突。

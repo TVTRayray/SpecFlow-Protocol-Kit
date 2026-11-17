@@ -1,23 +1,22 @@
-# Codex Adapter 操作手册
+# Codex 作为 Worker 的操作手册
 
 Codex 是 SpecFlow 的一个执行端，不再被假定为整个工作流的唯一承载者。
 
 ## 接入
 
 1. 将项目的 [Agent Contract](../02-project-template/AGENT.md) 合并到 `AGENTS.md`。
-2. 在 `.specflow/config.yaml` 注册 adapter：
+2. 在 `.specflow/config.yaml` 中让 role 走 `hc` adapter，并把启动命令设为 Codex：
 
 ```yaml
 agents:
-  codex:
-    adapter: codex
-routing:
-  implementer: codex
+  implementer: { adapter: hc }
+hc:
+  command: { implementer: [codex] }   # 任务提示词作为最后一个参数追加
 ```
 
-3. 为每个工作单生成 Codex 提示词：角色、`handoff.yaml` 路径、输入工件、允许路径、测试命令与明确的 subagent 策略必须同时出现。
+3. runtime 生成的提示词已包含角色、`handoff.yaml` 路径、输入工件、允许路径与 subagent 策略；项目特有约束写进 `hc.prompt_append`。
 
-如果当前 runtime 在 Herdr pane 中，可将对应 role 路由到 `herdr`；runtime 会创建兄弟 pane，等待 Agent 进入 `idle` 后再发送提示词。Herdr 未提供可用环境或启动失败时，会回退到手动交接。
+不用 hc 时把 role 路由到 `manual`，按下文手动交接。hc 启动失败时 dispatch 报错且不派发；需要改为手动交接时加 `--allow-fallback`。
 
 ## 手动交接示例
 

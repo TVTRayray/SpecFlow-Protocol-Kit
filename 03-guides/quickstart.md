@@ -66,18 +66,18 @@ node /path/to/specflow-protocol-kit/dist/cli.js dispatch add-team-permissions im
 node /path/to/specflow-protocol-kit/dist/cli.js prompt add-team-permissions <task-id>
 ```
 
-将 `prompt` 的输出粘贴到 Codex、Claude Code、Cursor 或其他工具中。若将对应 role 的 adapter 配置为 `herdr`，且当前命令运行在 Herdr pane（`HERDR_ENV=1`），dispatch 会自动创建兄弟 pane、唤起 Agent 并发送任务提示词；否则安全降级为上述手动流程。
+将 `prompt` 的输出粘贴到 Codex、Claude Code、Cursor 或其他工具中。若将对应 role 的 adapter 配置为 `hc`，dispatch 会用 herdr-core 在后台终端直接启动 Agent（任务提示词作为启动参数），见 [配置参考](configuration.md) 的 hc adapter 一节；hc 启动失败时 dispatch 报错且不派发，加 `--allow-fallback` 才改为上述手动流程。
 
-Herdr 会话可能懒加载，运行时可主动探查并记录状态：
+hc worker 的状态可主动探查并记录：
 
 ```bash
 node /path/to/specflow-protocol-kit/dist/cli.js monitor add-team-permissions <task-id>
 ```
 
-Herdr 启动后 runtime 会先等待 Agent 进入 `idle` 再发送任务，避免会话懒加载时丢失 prompt。若返回 `blocked`，先在 Herdr 中检查权限请求：
+若返回 `blocked`，先查看 worker 屏幕上的权限请求：
 
 ```bash
-herdr agent read <agent-name>
+hc read <address> --lines 0
 ```
 
 确认权限后再显式批准（默认发送 Enter）：
@@ -91,6 +91,8 @@ node /path/to/specflow-protocol-kit/dist/cli.js approve-agent add-team-permissio
 ```bash
 node /path/to/specflow-protocol-kit/dist/cli.js import-result add-team-permissions <task-id> /path/to/result.yaml
 ```
+
+导入前 runtime 会核对：result 的 `task_id`/`lease_id`、任务自派发以来改动的文件都在 `allowed_paths` 内（项目须为 git 工作区），以及 reviewer 的 QA 报告 Verdict 与 result 一致。任一不满足即拒绝导入，状态不变。
 
 - QA `pass`：该 spec 成为 `qa_passed`，runtime 自动开始下一个可执行 spec。
 - QA `repair`：若原因符合 `auto_repair` 且未超过次数，runtime 只把 QA 缺陷回交给 Implementer。

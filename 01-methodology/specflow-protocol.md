@@ -2,7 +2,7 @@
 
 ## 边界
 
-协议定义工件、状态、权限与交接格式；它不定义某个工具如何启动会话。Codex、Claude Code、Cursor 等平台通过 adapter 使用同一协议。没有 adapter 时也必须能生成可复制的人工交接包。
+协议定义工件、状态、权限与交接格式；它不定义某个工具如何启动会话。Claude Code、Codex 等工具作为 worker 使用同一协议：可自动启动的经 `hc` adapter（`hc.command` 决定启动哪个工具），其余经 `manual` adapter 的可复制交接包。没有 adapter 时也必须能生成可复制的人工交接包。
 
 ## 事实源
 
@@ -64,7 +64,8 @@ proposal → delta specs → design / tasks → implementation → QA → archiv
 - 每个可写 spec 必须有未过期的 task lease；同一目标同时最多一名 writer。
 - Reviewer 默认只写 review；Researcher 始终只读。
 - runtime 是唯一能创建/释放 lease、推进状态和归档的主体。
-- 发生中断时，lease 到期后才可重新派发，并保留旧交接记录；runtime 必须恢复 lease 创建前的 spec/change 状态，拒绝过期 lease 的迟到结果。
+- 发生中断时，lease 到期后才可重新派发，并保留旧交接记录；runtime 必须恢复 lease 创建前的 spec/change 状态，拒绝过期 lease 的迟到结果。可观察的 worker（hc）仍存活时 lease 续期，不按时间回收。
+- **写入范围由 runtime 校验**：派发时记录 git 基线（HEAD 与当时已有改动的内容哈希）；导入结果时，任务自派发以来改动的每个文件都必须落在其 `allowed_paths`、change 目录、`execution.derived_paths`（与范围内源文件同时变化的派生文件）或 `execution.scope_exempt` 中，或属于同一工作区里另一个有效任务的范围，否则拒绝导入。派发前已存在的改动不计入。人批准的 `add-path` 同时扩大正在运行的任务。非 git 工作区记录 `scope_unchecked`。
 
 ### 无自动 runtime 的手动模式
 
@@ -76,10 +77,10 @@ proposal → delta specs → design / tasks → implementation → QA → archiv
 2. **半自动交接**：用户选择目标 adapter；runtime 创建上下文与命令。
 3. **全自动交接**：adapter 能可靠启动工具、收集结果并回传 runtime。
 
-### Herdr adapter
+### hc adapter
 
-当配置将 role 路由到 `herdr` 且 runtime 运行在 `HERDR_ENV=1` 的 Herdr pane 中时，adapter 可以创建兄弟 pane、主动启动受支持的 Agent，并发送任务包提示词。Herdr 不可用或启动失败时必须降级为 Manual Adapter，不能阻断协议状态流转。
+当配置将 role 路由到 `hc` 时，runtime 用 herdr-core（`hc run --bg`）在后台终端启动 Agent，任务提示词作为启动参数传入，并把终端地址写入任务包。启动失败时默认**不派发**（不建 lease、不留任务包）并报错；只有 operator 显式选择 `--allow-fallback` 才降级为手动交接，降级记录为 `adapter_fallback`。
 
-由于 Herdr 对后台会话和权限界面可能懒加载，adapter 必须提供主动探查/监控，并把 Agent 状态写入 handoff 和 history。`blocked` 状态只表示需要人工检查；权限批准必须经过明确的人类确认后才能注入按键，adapter 不得自动批准未知命令或权限请求。
+hc 能观察 worker 是否存活，因此 lease 到期时若 worker 仍在运行，runtime 续期而不是回收；worker 已退出或终端消失时才按时间回收。`blocked` 状态只表示需要人工检查；权限批准必须经过明确的人类确认后才能注入按键，adapter 不得自动批准未知命令或权限请求。
 
 三种模式的工件、状态机与安全规则完全相同。
