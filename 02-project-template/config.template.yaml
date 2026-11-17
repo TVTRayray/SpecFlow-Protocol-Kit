@@ -1,7 +1,6 @@
 version: 1
 
 workflow:
-  initial_state: draft
   change_mode: delta_spec
   require_human_approval:
     - awaiting_plan_approval

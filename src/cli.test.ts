@@ -25,15 +25,15 @@ test("initializes and advances a planned change to a ready spec", async () => {
     await writeFile(join(project, ".specflow", "changes", "add-theme", "specs", "theme-toggle.md"), "# Delta Spec: theme-toggle\n\n## ADDED Requirements\n\n### Requirement: Theme Selection\n\nThe system MUST allow theme selection.\n");
     await run(project, "submit-plan", "add-theme");
     await run(project, "approve", "add-theme");
-    const state = parse(await readFile(join(project, ".specflow", "changes", "add-theme", "state.yaml"), "utf8")) as { state: string; specs: Array<{ state: string }> };
-    assert.equal(state.state, "ready");
+    const state = parse(await readFile(join(project, ".specflow", "changes", "add-theme", "state.yaml"), "utf8")) as { phase: string; specs: Array<{ state: string }> };
+    assert.equal(state.phase, "executing");
     assert.equal(state.specs[0]?.state, "ready");
     const status = await run(project, "status", "add-theme");
-    assert.match(status, /add-theme\s+ready\s+theme-toggle:ready/);
-    const projectState = parse(await readFile(join(project, ".specflow", "state.yaml"), "utf8")) as { active_changes: Array<{ change_id: string; state: string; updated_at: string }> };
+    assert.match(status, /add-theme\s+executing\s+theme-toggle:ready/);
+    const projectState = parse(await readFile(join(project, ".specflow", "state.yaml"), "utf8")) as { active_changes: Array<{ change_id: string; status: string; updated_at: string }> };
     assert.equal(projectState.active_changes.length, 1);
     assert.equal(projectState.active_changes[0]?.change_id, "add-theme");
-    assert.equal(projectState.active_changes[0]?.state, "ready");
+    assert.equal(projectState.active_changes[0]?.status, "executing");
     assert.match(projectState.active_changes[0]?.updated_at ?? "", /^\d{4}-\d{2}-\d{2}T/);
     await run(project, "validate", "add-theme");
   } finally {
@@ -46,7 +46,7 @@ test("does not approve an unsubmitted plan", async () => {
   try {
     await run(process.cwd(), "init", project);
     await run(project, "new", "bad-plan");
-    await assert.rejects(() => run(project, "approve", "bad-plan"), /Cannot approve change in state planning/);
+    await assert.rejects(() => run(project, "approve", "bad-plan"), /Cannot approve change in phase planning/);
   } finally {
     await rm(project, { recursive: true, force: true });
   }
@@ -78,8 +78,8 @@ test("runs an implementer and reviewer handoff through QA pass and archive", asy
     await writeFile(reviewerResult, stringify({ task_id: reviewerTask.task_id, lease_id: reviewerTask.lease_id, outcome: "completed", verdict: "pass" }));
     await run(project, "import-result", "add-theme", reviewerTask.task_id, reviewerResult);
 
-    const state = parse(await readFile(join(project, ".specflow", "changes", "add-theme", "state.yaml"), "utf8")) as { state: string };
-    assert.equal(state.state, "awaiting_archive_approval");
+    const state = parse(await readFile(join(project, ".specflow", "changes", "add-theme", "state.yaml"), "utf8")) as { phase: string };
+    assert.equal(state.phase, "awaiting_archive_approval");
     await writeFile(join(project, ".specflow", "changes", "add-theme", "specs", "theme-toggle.md"), "# Delta Spec: theme-toggle\n\n## ADDED Requirements\n\n### Requirement: Theme Selection\n\nThe system MUST allow theme selection.\n\n#### Scenario: Toggle\n\n- **GIVEN** a user\n- **WHEN** the user changes theme\n- **THEN** the preference is saved.\n");
     await assert.rejects(() => run(project, "validate", "add-theme"), /template placeholders/);
     await assert.rejects(() => run(project, "archive", "add-theme"), /template placeholders/);
@@ -94,8 +94,8 @@ test("runs an implementer and reviewer handoff through QA pass and archive", asy
     const archiveDir = join(project, ".specflow", "history", history[0]!);
     const archived = await readFile(join(archiveDir, "sync_report.md"), "utf8");
     assert.match(archived, /ADDED Theme Selection/);
-    const archivedState = parse(await readFile(join(archiveDir, "state.yaml"), "utf8")) as { state: string; history: Array<{ event: string; detail?: string }> };
-    assert.equal(archivedState.state, "archived");
+    const archivedState = parse(await readFile(join(archiveDir, "state.yaml"), "utf8")) as { phase: string; history: Array<{ event: string; detail?: string }> };
+    assert.equal(archivedState.phase, "archived");
     const archiveEvent = archivedState.history.at(-1);
     assert.equal(archiveEvent?.event, "archive_completed");
     assert.equal(archiveEvent?.detail, "Merged 1 Delta Spec file(s).");
@@ -138,8 +138,8 @@ test("returns an allowed QA finding to a bounded repair loop", async () => {
     await assert.rejects(() => run(project, "import-result", "repair-flow", reviewerTask.task_id, reviewerResult), /QA report verdict pass does not match result verdict repair/);
     await writeFile(reportPath, "# QA Report\n\n## Verdict\n\n`repair`（缺少边界测试）\n\n## Findings\n\n- 不是 pass\n");
     await run(project, "import-result", "repair-flow", reviewerTask.task_id, reviewerResult);
-    const state = parse(await readFile(join(project, ".specflow", "changes", "repair-flow", "state.yaml"), "utf8")) as { state: string; specs: Array<{ state: string; qa_attempts: number }> };
-    assert.equal(state.state, "repairing");
+    const state = parse(await readFile(join(project, ".specflow", "changes", "repair-flow", "state.yaml"), "utf8")) as { phase: string; specs: Array<{ state: string; qa_attempts: number }> };
+    assert.equal(state.phase, "executing");
     assert.equal(state.specs[0]?.state, "repairing");
     assert.equal(state.specs[0]?.qa_attempts, 1);
     await run(project, "dispatch", "repair-flow", "implementer", "--spec", "feature");
@@ -258,8 +258,8 @@ test("imports a result written at its canonical handoff path and states the resu
     const canonical = join(handoffDir, `${task.task_id}.result.yaml`);
     await writeFile(canonical, stringify({ task_id: task.task_id, lease_id: task.lease_id, outcome: "completed", evidence: { changed_files: ["src/a.ts"], test_results: ["npm test: passed"] } }));
     await run(project, "import-result", "canonical", task.task_id, canonical);
-    const state = parse(await readFile(join(project, ".specflow", "changes", "canonical", "state.yaml"), "utf8")) as { state: string };
-    assert.equal(state.state, "reviewing");
+    const state = parse(await readFile(join(project, ".specflow", "changes", "canonical", "state.yaml"), "utf8")) as { phase: string; specs: Array<{ state: string }> };
+    assert.deepEqual([state.phase, state.specs[0]?.state], ["executing", "reviewing"]);
   } finally {
     await rm(project, { recursive: true, force: true });
   }
@@ -280,8 +280,8 @@ test("dispatches a bounded read-only subagent without changing the main flow", a
     const result = join(project, "subagent-result.yaml");
     await writeFile(result, stringify({ task_id: task.task_id, lease_id: task.lease_id, outcome: "completed", summary: "architecture inspected" }));
     await run(project, "import-result", "research-flow", task.task_id, result);
-    const state = parse(await readFile(join(project, ".specflow", "changes", "research-flow", "state.yaml"), "utf8")) as { state: string; leases: unknown[]; history: Array<{ event: string }> };
-    assert.equal(state.state, "planning");
+    const state = parse(await readFile(join(project, ".specflow", "changes", "research-flow", "state.yaml"), "utf8")) as { phase: string; leases: unknown[]; history: Array<{ event: string }> };
+    assert.equal(state.phase, "planning");
     assert.equal(state.leases.length, 0);
     assert.ok(state.history.some((event) => event.event === "subagent_completed"));
   } finally {
@@ -319,7 +319,7 @@ test("applies label route overrides", async () => {
   }
 });
 
-test("returns a spec to ready when its implementer needs a decision, so resolve can redispatch", async () => {
+test("holds a spec whose implementer needs a decision, and resolve resumes it for redispatch", async () => {
   const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
   try {
     await run(process.cwd(), "init", project);
@@ -334,13 +334,13 @@ test("returns a spec to ready when its implementer needs a decision, so resolve 
     const result = join(project, "result.yaml");
     await writeFile(result, stringify({ task_id: task.task_id, lease_id: task.lease_id, outcome: "needs_decision", summary: "token conflict" }));
     await run(project, "import-result", "decide", task.task_id, result);
-    let state = parse(await readFile(join(changeDir, "state.yaml"), "utf8")) as { state: string; resume_state?: string; specs: Array<{ state: string }> };
-    assert.equal(state.state, "decision_required");
-    assert.equal(state.resume_state, "ready");
-    assert.equal(state.specs[0]?.state, "ready");
+    let state = parse(await readFile(join(changeDir, "state.yaml"), "utf8")) as { phase: string; hold?: unknown; leases: unknown[]; specs: Array<{ state: string; resume_state?: string }> };
+    assert.deepEqual([state.phase, state.hold, state.leases.length], ["executing", undefined, 0]);
+    assert.deepEqual([state.specs[0]?.state, state.specs[0]?.resume_state], ["decision_required", "ready"]);
+    await assert.rejects(() => run(project, "dispatch", "decide", "implementer", "--spec", "only"), /not ready for implementation \(decision_required\)/);
     await run(project, "resolve", "decide", "previous", "--reason", "use darker token");
-    state = parse(await readFile(join(changeDir, "state.yaml"), "utf8")) as { state: string; specs: Array<{ state: string }> };
-    assert.equal(state.state, "ready");
+    state = parse(await readFile(join(changeDir, "state.yaml"), "utf8")) as { phase: string; hold?: unknown; leases: unknown[]; specs: Array<{ state: string; resume_state?: string }> };
+    assert.deepEqual([state.specs[0]?.state, state.specs[0]?.resume_state], ["ready", undefined]);
     await run(project, "dispatch", "decide", "implementer", "--spec", "only");
   } finally {
     await rm(project, { recursive: true, force: true });
@@ -370,8 +370,8 @@ test("resolve to repairing returns a reviewer-escalated spec to the implementer"
     await writeFile(reviewResult, stringify({ task_id: review.task_id, lease_id: review.lease_id, outcome: "completed", verdict: "escalation", category: "permission_insufficient" }));
     await run(project, "import-result", "escalate", review.task_id, reviewResult);
     await run(project, "resolve", "escalate", "repairing", "--reason", "remove out-of-scope guard");
-    const state = parse(await readFile(join(changeDir, "state.yaml"), "utf8")) as { state: string; specs: Array<{ state: string }> };
-    assert.equal(state.state, "repairing");
+    const state = parse(await readFile(join(changeDir, "state.yaml"), "utf8")) as { phase: string; specs: Array<{ state: string }> };
+    assert.equal(state.phase, "executing");
     assert.equal(state.specs[0]?.state, "repairing");
     await run(project, "dispatch", "escalate", "implementer", "--spec", "only");
   } finally {
@@ -415,7 +415,7 @@ test("add-path widens a spec scope with an audit record before the next dispatch
   }
 });
 
-test("resolve releases a spec left implementing without a lease", async () => {
+test("migrates a legacy change-level decision and releases a spec left implementing without a lease", async () => {
   const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
   try {
     await run(process.cwd(), "init", project);
@@ -425,13 +425,18 @@ test("resolve releases a spec left implementing without a lease", async () => {
     await run(project, "approve", "legacy");
     const statePath = join(project, ".specflow", "changes", "legacy", "state.yaml");
     const legacy = parse(await readFile(statePath, "utf8")) as Record<string, unknown> & { specs: Array<{ state: string }> };
+    delete legacy.phase;
     legacy.state = "decision_required";
     legacy.resume_state = "implementing";
     legacy.specs[0]!.state = "implementing";
+    legacy.history = [...(legacy.history as unknown[]), { at: new Date().toISOString(), event: "decision_required", detail: "token conflict" }];
     await writeFile(statePath, stringify(legacy));
+    assert.match(await run(project, "status", "legacy"), /^legacy {2}executing \[decision_required\] {2}only:implementing$/m);
+    assert.match(await run(project, "next", "legacy"), /\[human\] Change is decision_required: token conflict/);
+    await assert.rejects(() => run(project, "dispatch", "legacy", "implementer", "--spec", "only"), /while legacy is decision_required/);
     await run(project, "resolve", "legacy", "previous", "--reason", "decided");
-    const state = parse(await readFile(statePath, "utf8")) as { state: string; specs: Array<{ state: string }> };
-    assert.equal(state.state, "ready");
+    const state = parse(await readFile(statePath, "utf8")) as Record<string, unknown> & { specs: Array<{ state: string }> };
+    assert.deepEqual([state.phase, state.hold, state.state, state.resume_state], ["executing", undefined, undefined, undefined]);
     assert.equal(state.specs[0]?.state, "ready");
   } finally {
     await rm(project, { recursive: true, force: true });
@@ -460,8 +465,8 @@ test("imports a matching result after its lease expires", async () => {
     await writeFile(resultPath, stringify({ task_id: task.task_id, lease_id: task.lease_id, outcome: "completed", evidence: { changed_files: ["src/runtime.ts"], test_results: ["npm test: passed"] } }));
 
     await run(project, "import-result", "late-result", task.task_id, resultPath);
-    const imported = parse(await readFile(statePath, "utf8")) as { state: string; leases: unknown[]; history: Array<{ event: string }> };
-    assert.equal(imported.state, "reviewing");
+    const imported = parse(await readFile(statePath, "utf8")) as { phase: string; specs: Array<{ state: string }>; leases: unknown[]; history: Array<{ event: string }> };
+    assert.deepEqual([imported.phase, imported.specs[0]?.state], ["executing", "reviewing"]);
     assert.equal(imported.leases.length, 0);
     assert.ok(imported.history.some((event) => event.event === "late_result_imported"));
   } finally {
@@ -517,11 +522,11 @@ test("reopens one passed spec with audit history, guards, and a new QA cycle", a
     const statePath = join(dir, "state.yaml");
     const indexPath = join(project, ".specflow", "state.yaml");
     const state = parse(await readFile(statePath, "utf8")) as {
-      state: string; updated_at: string; leases: unknown[];
+      phase: string; updated_at: string; leases: unknown[];
       specs: Array<{ id: string; state: string; qa_attempts: number; qa_report?: string | null; updated_at?: string }>;
       history: Array<{ event: string; detail?: string }>;
     };
-    state.state = "awaiting_archive_approval";
+    state.phase = "awaiting_archive_approval";
     for (const spec of state.specs) {
       spec.state = "qa_passed";
       spec.qa_report = `reviews/${spec.id}-old.md`;
@@ -550,15 +555,15 @@ test("reopens one passed spec with audit history, guards, and a new QA cycle", a
     await writeFile(statePath, stringify(state));
     await unchanged(["--spec", "first", "--reason", "defect", "--confirm"], /leases are active/);
     state.leases = [];
-    state.state = "ready";
+    state.phase = "executing";
     await writeFile(statePath, stringify(state));
-    await unchanged(["--spec", "first", "--reason", "defect", "--confirm"], /state ready/);
-    state.state = "awaiting_archive_approval";
+    await unchanged(["--spec", "first", "--reason", "defect", "--confirm"], /phase executing/);
+    state.phase = "awaiting_archive_approval";
     await writeFile(statePath, stringify(state));
 
     await run(project, "reopen-qa", "reopen-flow", "--spec", "first", "--reason", "  regression found  ", "--confirm");
     const reopened = parse(await readFile(statePath, "utf8")) as typeof state;
-    assert.equal(reopened.state, "repairing");
+    assert.equal(reopened.phase, "executing");
     assert.notEqual(reopened.updated_at, state.updated_at);
     assert.equal(reopened.specs[0]?.state, "repairing");
     assert.match(reopened.specs[0]?.updated_at ?? "", /^\d{4}-\d{2}-\d{2}T/);
@@ -569,11 +574,11 @@ test("reopens one passed spec with audit history, guards, and a new QA cycle", a
     assert.deepEqual(JSON.parse(reopened.history.at(-1)?.detail ?? ""), { spec: "first", reason: "regression found", previous_qa_report: "reviews/first-old.md" });
     assert.equal(reopened.history.at(-1)?.event, "qa_reopened");
     assert.deepEqual(reopened.history.slice(0, -1), state.history);
-    const index = parse(await readFile(indexPath, "utf8")) as { active_changes: Array<{ state: string }> };
-    assert.equal(index.active_changes[0]?.state, "repairing");
+    const index = parse(await readFile(indexPath, "utf8")) as { active_changes: Array<{ status: string }> };
+    assert.equal(index.active_changes[0]?.status, "executing");
     await run(project, "validate", "reopen-flow");
-    await assert.rejects(() => run(project, "archive", "reopen-flow"), /Cannot archive change in state repairing/);
-    await unchanged(["--spec", "first", "--reason", "again", "--confirm"], /state repairing/);
+    await assert.rejects(() => run(project, "archive", "reopen-flow"), /Cannot archive change in phase executing/);
+    await unchanged(["--spec", "first", "--reason", "again", "--confirm"], /phase executing/);
 
     await run(project, "dispatch", "reopen-flow", "implementer", "--spec", "first");
     const handoffDir = join(dir, "handoffs");
@@ -591,7 +596,7 @@ test("reopens one passed spec with audit history, guards, and a new QA cycle", a
     await writeFile(resultPath, stringify({ task_id: reviewer.task_id, lease_id: reviewer.lease_id, outcome: "completed", verdict: "pass" }));
     await run(project, "import-result", "reopen-flow", reviewer.task_id, resultPath);
     const finished = parse(await readFile(statePath, "utf8")) as typeof state;
-    assert.equal(finished.state, "awaiting_archive_approval");
+    assert.equal(finished.phase, "awaiting_archive_approval");
     assert.equal(finished.specs[0]?.qa_report, `reviews/${reviewer.task_id}.md`);
     assert.equal(finished.specs[0]?.qa_attempts, 2);
     assert.deepEqual(finished.specs[1], state.specs[1]);
@@ -602,7 +607,7 @@ test("reopens one passed spec with audit history, guards, and a new QA cycle", a
   }
 });
 
-interface NextResult { change_id: string; state: string; actions: Array<{ kind: string; command?: string; spec_id?: string; task_id?: string; detail: string }> }
+interface NextResult { change_id: string; phase: string; status: string; actions: Array<{ kind: string; command?: string; spec_id?: string; task_id?: string; detail: string }> }
 
 async function next(project: string, changeId: string): Promise<NextResult> {
   return JSON.parse(await run(project, "next", changeId, "--json")) as NextResult;
@@ -635,15 +640,15 @@ test("next walks the operator through plan, dispatch, wait, review and archive",
     assert.equal((await next(project, "flow")).actions[0]?.command, "specflow dispatch flow reviewer --spec core");
 
     const brief = await run(project, "brief", "flow");
-    assert.match(brief, /# flow\s+state: reviewing/);
+    assert.match(brief, /# flow\s+phase: executing/);
     assert.match(brief, /Specs \(0\/2 qa_passed\)/);
     assert.match(brief, /ui\s+todo\s+deps: core/);
     assert.match(brief, /implementation_completed\s+core/);
     assert.match(brief, /\$ specflow dispatch flow reviewer --spec core/);
 
-    const state = parse(await readFile(join(changeDir, "state.yaml"), "utf8")) as { state: string; specs: Array<{ state: string }> };
+    const state = parse(await readFile(join(changeDir, "state.yaml"), "utf8")) as { phase: string; specs: Array<{ state: string }> };
     for (const spec of state.specs) spec.state = "qa_passed";
-    state.state = "awaiting_archive_approval";
+    state.phase = "awaiting_archive_approval";
     await writeFile(join(changeDir, "state.yaml"), stringify(state));
     result = await next(project, "flow");
     assert.deepEqual(result.actions.map((action) => [action.kind, action.command]), [["operator", "specflow validate flow"], ["human", "specflow archive flow"]]);
@@ -669,7 +674,7 @@ test("next and brief are read-only and report expired leases as the next dispatc
     const indexBefore = await readFile(join(project, ".specflow", "state.yaml"), "utf8");
 
     const result = await next(project, "late");
-    assert.equal(result.state, "ready");
+    assert.equal(result.phase, "executing");
     assert.deepEqual(result.actions.map((action) => action.kind), ["operator", "dispatch"]);
     assert.equal(result.actions[0]?.task_id, state.leases[0]!.task_id);
     assert.match(result.actions[0]?.detail ?? "", /expired 5m ago/);
@@ -710,9 +715,12 @@ test("next surfaces the pending human decision and respects max_parallel_workers
     await writeFile(resultPath, stringify({ task_id: task.task_id, lease_id: task.lease_id, outcome: "needs_decision", summary: "token conflict" }));
     await run(project, "import-result", "pair", task.task_id, resultPath);
     result = await next(project, "pair");
+    assert.equal(result.status, "executing [a:decision_required]");
     assert.equal(result.actions[0]?.kind, "human");
-    assert.match(result.actions[0]?.detail ?? "", /decision_required: token conflict \(resume_state: ready\)/);
-    assert.match(result.actions[0]?.command ?? "", /^specflow resolve pair /);
+    assert.match(result.actions[0]?.detail ?? "", /Spec a is decision_required \(token conflict\); previous resumes ready/);
+    assert.match(result.actions[0]?.command ?? "", /^specflow resolve pair --spec a /);
+    // The hold is a's alone: the independent spec b can proceed in the freed worker slot.
+    assert.deepEqual([result.actions[1]?.kind, result.actions[1]?.spec_id], ["dispatch", "b"]);
   } finally {
     await rm(project, { recursive: true, force: true });
   }
@@ -827,14 +835,14 @@ test("hc adapter refuses to answer a worker that is not blocked, and dispatches 
     const statePath = join(project, ".specflow", "changes", "hc-fallback", "state.yaml");
     const handoffDir = join(project, ".specflow", "changes", "hc-fallback", "handoffs");
     await assert.rejects(() => runEnv(project, failing.env, "dispatch", "hc-fallback", "implementer", "--spec", "hard"), /hc launch failed: hc: core is not running\nNothing was dispatched/);
-    const untouched = parse(await readFile(statePath, "utf8")) as { state: string; leases: unknown[] };
-    assert.deepEqual([untouched.state, untouched.leases.length], ["ready", 0]);
+    const untouched = parse(await readFile(statePath, "utf8")) as { phase: string; specs: Array<{ state: string }>; leases: unknown[] };
+    assert.deepEqual([untouched.specs[0]?.state, untouched.leases.length], ["ready", 0]);
     assert.deepEqual(await readdir(handoffDir), []);
 
     const output = await runEnv(project, failing.env, "dispatch", "hc-fallback", "implementer", "--spec", "hard", "--allow-fallback");
     assert.match(output, /Manual handoff: specflow prompt hc-fallback /);
-    const state = parse(await readFile(statePath, "utf8")) as { state: string; leases: unknown[]; history: Array<{ event: string; detail?: string }> };
-    assert.equal(state.state, "implementing");
+    const state = parse(await readFile(statePath, "utf8")) as { specs: Array<{ state: string }>; leases: unknown[]; history: Array<{ event: string; detail?: string }> };
+    assert.equal(state.specs[0]?.state, "implementing");
     assert.equal(state.leases.length, 1);
     assert.match(state.history.find((event) => event.event === "adapter_fallback")?.detail ?? "", /hc launch failed: hc: core is not running/);
 
@@ -915,13 +923,13 @@ test("import refuses files the task changed outside its allowed paths, allowing 
     const refusal = await run(project, "import-result", "scoped", task.task_id, resultPath).then(() => "", (error: Error) => error.message);
     assert.match(refusal, /changed files outside its allowed_paths:\n- README\.md\n- docs\/extra\.md\nRevert them, or have a human approve the scope: specflow add-path scoped core/);
     assert.doesNotMatch(refusal, /notes\.md|Cargo\.lock|settings\.local/);
-    assert.equal((parse(await readFile(join(project, ".specflow", "changes", "scoped", "state.yaml"), "utf8")) as { state: string }).state, "implementing");
+    assert.equal((parse(await readFile(join(project, ".specflow", "changes", "scoped", "state.yaml"), "utf8")) as { specs: Array<{ state: string }> }).specs[0]?.state, "implementing");
 
     await gitIn(project, "checkout", "--", "README.md");
     await run(project, "add-path", "scoped", "core", "--path", "docs/**", "--reason", "docs requested by contract", "--confirm");
     await run(project, "import-result", "scoped", task.task_id, resultPath);
-    const state = parse(await readFile(join(project, ".specflow", "changes", "scoped", "state.yaml"), "utf8")) as { state: string; history: Array<{ event: string; detail?: string }> };
-    assert.equal(state.state, "reviewing");
+    const state = parse(await readFile(join(project, ".specflow", "changes", "scoped", "state.yaml"), "utf8")) as { specs: Array<{ state: string }>; history: Array<{ event: string; detail?: string }> };
+    assert.equal(state.specs[0]?.state, "reviewing");
     assert.match(state.history.find((event) => event.event === "scope_checked")?.detail ?? "", /in scope; derived: Cargo\.lock; exempt: \.claude\/settings\.local\.json$/);
 
     // The reviewer may only write the change folder; a lockfile change without its source is not derived.
@@ -1004,6 +1012,65 @@ test("design artifacts count as written when they differ from the template, even
     const task = parse(await readFile(join(dir, "handoffs", (await readdir(join(dir, "handoffs")))[0]!), "utf8")) as { inputs: string[] };
     assert.ok(task.inputs.includes("design.md"));
     assert.ok(!task.inputs.includes("ux-design.md"));
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("parallel specs keep their own decisions; resolve targets one, and replanning restarts unfinished specs", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    const configPath = join(project, ".specflow", "config.yaml");
+    const config = parse(await readFile(configPath, "utf8")) as any;
+    config.execution.max_parallel_workers = 2;
+    config.execution.sequential_specs = false;
+    await writeFile(configPath, stringify(config));
+    await run(project, "new", "pair");
+    await run(project, "add-spec", "pair", "a", "A");
+    await run(project, "add-spec", "pair", "b", "B");
+    await run(project, "submit-plan", "pair");
+    await run(project, "approve", "pair");
+    const dir = join(project, ".specflow", "changes", "pair");
+    const statePath = join(dir, "state.yaml");
+    const read = async () => parse(await readFile(statePath, "utf8")) as { phase: string; specs: Array<{ id: string; state: string; resume_state?: string }> };
+    const specState = async () => Object.fromEntries((await read()).specs.map((spec) => [spec.id, spec.state]));
+    const finish = async (task: { task_id: string; lease_id: string }, fields: Record<string, unknown>) => {
+      const path = join(dir, "handoffs", `${task.task_id}.result.yaml`);
+      await writeFile(path, stringify({ task_id: task.task_id, lease_id: task.lease_id, ...fields }));
+      return run(project, "import-result", "pair", task.task_id, path);
+    };
+    await run(project, "dispatch", "pair", "implementer", "--spec", "a");
+    const implA = await taskOf(project, "pair", "implementer-");
+    await run(project, "dispatch", "pair", "implementer", "--spec", "b");
+    const implB = (await readdir(join(dir, "handoffs"))).filter((file) => file.startsWith("implementer-") && file !== `${implA.task_id}.yaml`)[0]!;
+    const taskB = parse(await readFile(join(dir, "handoffs", implB), "utf8")) as { task_id: string; lease_id: string };
+
+    await finish(implA, { outcome: "needs_decision", summary: "token conflict" });
+    // Importing b's completion must not overwrite a's pending decision.
+    await finish(taskB, { outcome: "completed", evidence: { changed_files: ["src/b.ts"], test_results: ["ok"] } });
+    assert.deepEqual(await specState(), { a: "decision_required", b: "reviewing" });
+
+    await run(project, "dispatch", "pair", "reviewer", "--spec", "b");
+    const review = await taskOf(project, "pair", "reviewer-");
+    await writeFile(join(dir, "reviews", `${review.task_id}.md`), "# QA Report\n\n## Verdict\n\n`escalation`\n");
+    await finish(review, { outcome: "completed", verdict: "escalation", category: "architecture_decision" });
+    assert.deepEqual(await specState(), { a: "decision_required", b: "decision_required" });
+    assert.match(await run(project, "status", "pair"), /^pair {2}executing \[a:decision_required, b:decision_required\]/m);
+
+    await assert.rejects(() => run(project, "resolve", "pair", "previous", "--reason", "x"), /Several specs wait on a decision \(a, b\); pass --spec/);
+    await assert.rejects(() => run(project, "resolve", "pair", "--spec", "a", "reviewing", "--reason", "x"), /Cannot resume spec a to reviewing: it was paused before its implementation finished \(resumes ready\)/);
+    await run(project, "resolve", "pair", "--spec", "b", "repairing", "--reason", "keep the adapter boundary");
+    assert.deepEqual(await specState(), { a: "decision_required", b: "repairing" });
+    const history = (parse(await readFile(statePath, "utf8")) as { history: Array<{ event: string; detail?: string }> }).history;
+    assert.equal(history.at(-1)?.detail, "b: repairing: keep the adapter boundary");
+
+    await run(project, "resolve", "pair", "planning", "--reason", "split the token work out");
+    assert.deepEqual([(await read()).phase, await specState()], ["planning", { a: "todo", b: "todo" }]);
+    assert.ok((await read()).specs.every((spec) => spec.resume_state === undefined));
+    await run(project, "submit-plan", "pair");
+    await run(project, "approve", "pair");
+    assert.deepEqual(await specState(), { a: "ready", b: "ready" });
   } finally {
     await rm(project, { recursive: true, force: true });
   }

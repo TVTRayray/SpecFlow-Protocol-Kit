@@ -1,37 +1,79 @@
-# Change State Machine
+# State Machine
 
-## 默认状态
+一个 change 只保存**阶段**（phase）；实施进度保存在各个 spec 上。需要人决定的暂停属于具体对象：属于某个 spec 时是该 spec 的 `decision_required` / `blocked` 状态，只有不针对任何 spec 的暂停（例如 planner 需要决策）才是 change 级的 `hold`。
+
+这样并行执行时，状态不会互相覆盖：spec A 等待决策期间导入 spec B 的结果，A 的决策仍然保留；与 A 无关的 spec 可以继续。
+
+runtime 的转换表在 `src/state.ts`，每次状态变化都经它校验；下面两张表与代码由测试保持一致。
+
+## Change phase
 
 ```text
-draft → planning → awaiting_plan_approval → ready
-     → implementing ⇄ reviewing ⇄ repairing
-     → awaiting_archive_approval → archived
-                         ↘ blocked / decision_required / cancelled
+planning → awaiting_plan_approval → executing ⇄ awaiting_archive_approval → archived
+    ↑                                   │
+    └──────── resolve planning ─────────┘        planning / executing ↘ cancelled
 ```
 
-`ready` 中 runtime 选择依赖已满足的下一个 spec；`repairing` 只能处理最新 QA 报告列出的问题。`decision_required` 在人类记录决定后，依据决定回到 `planning`、`ready`、`repairing`，或转为 `cancelled`。
-
-每个 spec 另有局部状态：`todo → ready → implementing → reviewing → qa_passed`；QA `repair` 时进入 `repairing`，修复完成后回到 `reviewing`。`blocked` 可以从任何非终态进入，解除后回到阻塞前状态。只有所有 spec 均为 `qa_passed` 时，change 才能申请归档。
-
-## 转换规则
-
-| 当前状态 | 允许转换 | 触发者 / 条件 |
+| 当前 phase | 允许转换到 | 触发 |
 | --- | --- | --- |
-| `draft` | `planning` / `cancelled` | runtime 创建 change / 人工取消 |
-| `draft` / `planning` | `awaiting_plan_approval` | 所需规划工件通过格式校验 |
-| `awaiting_plan_approval` | `ready` | 人工批准 |
-| `ready` | `implementing` | runtime 创建 implementer lease |
-| `implementing` | `reviewing` | completion report 和测试证据齐全 |
-| `reviewing` | `ready` | QA 通过；若所有 spec 已通过，runtime 随即申请归档 |
-| `reviewing` | `repairing` | QA 的 repair 结论符合自动修复策略 |
-| `reviewing` | `decision_required` | 需求歧义、架构/安全风险，或超出重试上限 |
-| `repairing` | `reviewing` | 修复报告和测试证据齐全 |
-| `ready` | `awaiting_archive_approval` | 全部 spec 达到 QA passed，汇总验证通过 |
-| `awaiting_archive_approval` | `archived` | 人工批准并完成 Delta 合并 |
-| 任一非终态 | `blocked` / `decision_required` / `cancelled` | 阻塞、升级或人工取消；记录原因与前一状态 |
-| `blocked` | 阻塞前状态 | 阻塞已解除且 runtime 验证证据 |
-| `decision_required` | `planning` / `ready` / `repairing` / `cancelled` | 人工记录决定和理由 |
+| `planning` | `awaiting_plan_approval`, `cancelled` | `submit-plan` 或 planner 完成；人工取消（`resolve cancelled`） |
+| `awaiting_plan_approval` | `executing` | 人工 `approve` |
+| `executing` | `awaiting_archive_approval`, `planning`, `cancelled` | 全部 spec `qa_passed`；人工决定重新规划或取消 |
+| `awaiting_archive_approval` | `executing`, `archived` | 人工 `reopen-qa`；人工 `archive` |
+| `archived` | — | 终态 |
+| `cancelled` | — | 终态 |
+
+change 级 `hold`（`decision_required` / `blocked`）不改变 phase，只阻止该 change 的派发与提交计划，直到 `resolve`。
+
+## Spec 状态
+
+```text
+todo → ready → implementing → reviewing → qa_passed
+                   ↑              │  ↑         │
+                   └── repairing ←┘  │         │ reopen-qa
+                          ↑          │         ↓
+                          └──────────┴──── repairing
+implementing / reviewing ↘ decision_required | blocked → (resolve) ready | repairing | reviewing
+```
+
+| 当前状态 | 允许转换到 | 触发 |
+| --- | --- | --- |
+| `todo` | `ready` | 依赖全部 `qa_passed`；`sequential_specs` 时一次只放行一个 |
+| `ready` | `implementing`, `todo` | 派发 implementer；重新规划 |
+| `implementing` | `reviewing`, `ready`, `repairing`, `decision_required`, `blocked`, `todo` | implementer 完成；lease 过期或无 lease 被释放（回到派发前状态）；implementer 请求决策或受阻；重新规划 |
+| `reviewing` | `qa_passed`, `repairing`, `decision_required`, `blocked`, `todo` | QA `pass`；QA `repair` 且符合自动修复策略；QA `escalation`、超出修复次数或 reviewer 受阻；重新规划 |
+| `repairing` | `implementing`, `todo` | 派发修复轮；重新规划 |
+| `qa_passed` | `repairing` | 归档批准前 `reopen-qa` |
+| `decision_required` | `ready`, `repairing`, `reviewing`, `todo` | 人工 `resolve`（`previous` 回到 `resume_state`）；重新规划 |
+| `blocked` | `ready`, `repairing`, `reviewing`, `todo` | 同上 |
+
+reviewer 的 lease 不改变 spec 状态（spec 在审查期间保持 `reviewing`）。
+
+## 暂停与恢复
+
+spec 进入 `decision_required` / `blocked` 时记录 `resume_state`：
+
+| 来源 | `resume_state` |
+| --- | --- |
+| implementer 返回 `needs_decision` / `blocked` | 派发前状态（`ready` 或 `repairing`） |
+| reviewer 返回 `escalation`、`needs_decision` / `blocked` | `reviewing` |
+| QA `repair` 但类别需要升级或超过修复次数 | `repairing` |
+
+`specflow resolve <change> [--spec <id>] <target> --reason "..."`：
+
+| target | 作用 |
+| --- | --- |
+| `previous` | spec 回到 `resume_state`；change 级 hold 直接解除 |
+| `ready` / `repairing` / `reviewing` | spec 按人的决定重新实现 / 带着 QA 发现修复 / 重新审查 |
+| `planning` | 所有未通过 QA 的 spec 回到 `todo`，change 回到 `planning`；需无运行中的任务 |
+| `cancelled` | change 取消；需无运行中的任务 |
+
+只有一个对象在等待决策时可省略 `--spec`；多个 spec 同时等待时必须指明。
 
 ## 默认升级策略
 
-普通实现缺陷、缺失测试或回归允许自动修复两次。`qa_attempts` 按**单个 spec**记录已经派发的修复次数：收到 QA `repair` 时，若 `qa_attempts < max_attempts`，runtime 将计数加一并进入 `repairing`；否则生成 `repeated_failure` 并进入 `decision_required`。因此 `max_attempts: 2` 恰好允许两次完整的修复→复审循环。以下情况立即升级：`requirements_conflict`、`ambiguous_requirement`、`architecture_decision`、`security_risk`、`data_migration`、`permission_insufficient`。具体值由 `config.yaml` 覆盖。
+普通实现缺陷、缺失测试或回归允许自动修复两次。`qa_attempts` 按**单个 spec**记录已经派发的修复次数：收到 QA `repair` 时，若 `qa_attempts < max_attempts`，runtime 将计数加一并转为 `repairing`；否则该 spec 以 `repeated_failure` 进入 `decision_required`。因此 `max_attempts: 2` 恰好允许两次完整的修复→复审循环。以下情况立即升级：`requirements_conflict`、`ambiguous_requirement`、`architecture_decision`、`security_risk`、`data_migration`、`permission_insufficient`。具体值由 `config.yaml` 覆盖。
+
+## 旧格式
+
+runtime 读取旧版 `state.yaml`（含 change 级 `state`、`resume_state`、lease 的 `previous_change_state`）时自动迁移：`ready`/`implementing`/`reviewing`/`repairing` 归入 `executing`；旧的 `decision_required` / `blocked` 变为 change 级 hold，用 `resolve` 解除。下一次写入时保存为新格式。

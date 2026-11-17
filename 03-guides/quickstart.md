@@ -96,7 +96,7 @@ node /path/to/specflow-protocol-kit/dist/cli.js import-result add-team-permissio
 
 - QA `pass`：该 spec 成为 `qa_passed`，runtime 自动开始下一个可执行 spec。
 - QA `repair`：若原因符合 `auto_repair` 且未超过次数，runtime 只把 QA 缺陷回交给 Implementer。
-- QA `escalation`：状态变为 `decision_required`，用户决定后才继续。
+- QA `escalation`：该 spec 变为 `decision_required`，用户决定后才继续；其他不依赖它的 spec 不受影响。
 
 用户随时查看：
 
@@ -113,10 +113,10 @@ node /path/to/specflow-protocol-kit/dist/cli.js next [change-id] [--json]       
 
 两者都是只读命令：按与下一次 `dispatch` 相同的规则判断 lease 是否过期，但不会写入任何状态。`next` 的动作类型为 `dispatch`（编排器可直接执行）、`wait`（等待 worker 结果）、`operator`（编排器检查后执行）、`human`（需要人工批准或决策）和 `anomaly`（状态异常，先检查 history）。
 
-若状态进入 `blocked` 或 `decision_required`，人类给出决定后由 operator_runtime 显式恢复：
+某个 spec（或规划阶段的 change）进入 `blocked` 或 `decision_required` 时，人类给出决定后由 operator_runtime 显式恢复；多个 spec 同时等待时用 `--spec` 指明（目标含义见 [状态机](../01-methodology/state-machine.md)）：
 
 ```bash
-node /path/to/specflow-protocol-kit/dist/cli.js resolve add-team-permissions ready --reason "采用兼容旧 token 的方案"
+node /path/to/specflow-protocol-kit/dist/cli.js resolve add-team-permissions --spec roles ready --reason "采用兼容旧 token 的方案"
 ```
 
 ## 4. 汇总验证与归档

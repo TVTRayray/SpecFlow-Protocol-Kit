@@ -13,13 +13,13 @@
 | `changes/<id>/specs/` | 本次变更的 Delta Spec | planner；经控制的 implementer 更新 |
 | `changes/<id>/tasks.md` | 可执行任务与完成状态 | planner、implementer |
 | `changes/<id>/reviews/` | QA 证据与结论 | reviewer |
-| `changes/<id>/state.yaml` | change 状态、租约、尝试次数 | runtime |
+| `changes/<id>/state.yaml` | change 阶段、spec 状态、租约、尝试次数（见 [状态机](state-machine.md)） | runtime |
 
 项目级 `.specflow/state.yaml` 只是 active changes、运行模式和最近事件的**派生索引**；单个 change 的 `state.yaml` 才是该 change 的权威状态。发生不一致时，以 change state 为准并重建项目索引。
 
 Agent 不得仅凭聊天结论改变状态；必须提交协议工件，runtime 验证后才能转换状态。
 
-归档批准前的 QA 重开仅由 operator/runtime 执行 `specflow reopen-qa <change-id> --spec <spec-id> --reason <text> --confirm`：change 必须为 `awaiting_archive_approval`、目标 spec 必须为 `qa_passed`、且不得存在任何 lease。仅目标 spec 与 change 转为 `repairing` 并更新 `updated_at`；保留 `qa_attempts`、其他 spec、原 QA 文件和 history。原 `qa_report` 路径记录在 `qa_reopened` 事件中，当前指针清空，直到新的 Reviewer QA 结果导入；随后按普通实现/复审流程推进。拒绝不写状态或索引，重开不代表人工归档批准。
+归档批准前的 QA 重开仅由 operator/runtime 执行 `specflow reopen-qa <change-id> --spec <spec-id> --reason <text> --confirm`：change 必须处于 `awaiting_archive_approval` 阶段、目标 spec 必须为 `qa_passed`、且不得存在任何 lease。目标 spec 转为 `repairing`，change 回到 `executing` 阶段；保留 `qa_attempts`、其他 spec、原 QA 文件和 history。原 `qa_report` 路径记录在 `qa_reopened` 事件中，当前指针清空，直到新的 Reviewer QA 结果导入；随后按普通实现/复审流程推进。拒绝不写状态或索引，重开不代表人工归档批准。
 
 ## Change 工件依赖
 

@@ -92,7 +92,7 @@ D=.specflow/changes/$C
 
 向人说明：`ESCALATION <spec> <类别>: <一句话问题>; 证据: <文件路径>; 选项: A) ... B) ...`，优先用 `AskUserQuestion` 给出带推荐项的选项；需要引起注意时 `notify-send "SpecFlow 需要决策" "<一句话>"`。
 
-人决定后：按授权修改工件并在 proposal 的决策节记录，`$SF resolve $C <target> --reason "<决定与理由>"`，再回到主循环。**决定必须落盘**：长期授权写进 `.specflow/ORCHESTRATOR.md` 的"长期授权"节，一次性决定写进 `--reason` 或 proposal。只存在于聊天里的决定会在下次重启时丢失。
+人决定后：按授权修改工件并在 proposal 的决策节记录，`$SF resolve $C [--spec <id>] <target> --reason "<决定与理由>"`（`next` 给出的命令已带 `--spec`；target 含义见 `docs/01-methodology/state-machine.md`），再回到主循环。等待决策的只是那个 spec：其他不依赖它的 spec 照常推进，`next` 会同时列出。**决定必须落盘**：长期授权写进 `.specflow/ORCHESTRATOR.md` 的"长期授权"节，一次性决定写进 `--reason` 或 proposal。只存在于聊天里的决定会在下次重启时丢失。
 
 ## 7. 收尾（awaiting_archive_approval）
 

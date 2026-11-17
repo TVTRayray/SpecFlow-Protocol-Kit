@@ -6,58 +6,12 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { parse, stringify } from "yaml";
+import {
+  type Change, type Lease, type Role, type SpecItem, type SpecState, type SubagentRole,
+  completeIfAllPassed, describeChange, getSpec, heldSpecs, holdSpec, migrateChange, moveSpec, now, promoteReadySpecs, record, setPhase,
+} from "./state.js";
 
-type Role = "planner" | "implementer" | "reviewer";
-type SubagentRole = "codebase_researcher" | "test_auditor" | "independent_reviewer";
-type ChangeState =
-  | "draft"
-  | "planning"
-  | "awaiting_plan_approval"
-  | "ready"
-  | "implementing"
-  | "reviewing"
-  | "repairing"
-  | "awaiting_archive_approval"
-  | "decision_required"
-  | "blocked"
-  | "archived"
-  | "cancelled";
-type SpecState = "todo" | "ready" | "implementing" | "reviewing" | "repairing" | "qa_passed" | "blocked";
 type Verdict = "pass" | "repair" | "escalation";
-
-interface SpecItem {
-  id: string;
-  title: string;
-  state: SpecState;
-  depends_on: string[];
-  paths?: string[];
-  qa_attempts: number;
-  qa_report?: string | null;
-  updated_at?: string;
-}
-
-interface Lease {
-  id: string;
-  task_id: string;
-  role: Role | "subagent";
-  subagent_role?: SubagentRole;
-  spec_id?: string;
-  expires_at: string;
-  previous_spec_state?: SpecState;
-  previous_change_state?: ChangeState;
-}
-
-interface Change {
-  change_id: string;
-  state: ChangeState;
-  created_at: string;
-  updated_at: string;
-  specs: SpecItem[];
-  leases: Lease[];
-  history: Array<{ at: string; event: string; detail?: string }>;
-  labels?: string[];
-  resume_state?: ChangeState;
-}
 
 interface RouteOverride {
   role?: Role;
@@ -135,7 +89,7 @@ interface Result {
 
 interface ProjectState {
   runtime_mode?: "managed" | "operator";
-  active_changes: Array<{ change_id: string; state: ChangeState; updated_at: string }>;
+  active_changes: Array<{ change_id: string; status: string; updated_at: string }>;
   recent_events: Array<{ at: string; change_id: string; event: string; detail?: string }>;
 }
 
@@ -196,10 +150,6 @@ function fail(message: string): never {
   throw new Error(message);
 }
 
-function now(): string {
-  return new Date().toISOString();
-}
-
 function id(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -253,6 +203,36 @@ function processAlive(pid: number): boolean {
   }
 }
 
+// A crashed holder leaves its pid behind; an empty file is a live holder between create and write.
+async function lockHolder(lock: string): Promise<{ content: string; stale: boolean }> {
+  const content = (await readFile(lock, "utf8").catch(() => "")).trim();
+  const age = Date.now() - ((await stat(lock).catch(() => undefined))?.mtimeMs ?? Date.now());
+  return { content, stale: content ? !processAlive(Number(content)) : age > 5_000 };
+}
+
+// Removing a stale lock must itself be exclusive: otherwise a waiter that saw the stale lock can delete the fresh
+// lock another waiter just created, and both enter. Only the owner of `<lock>.break` may remove the lock, and only
+// if it still holds the same dead content (no one else can replace a stale lock while the break marker is held).
+async function breakStaleLock(lock: string, seen: string): Promise<void> {
+  const marker = `${lock}.break`;
+  try {
+    await writeFile(marker, String(process.pid), { flag: "wx" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    // A breaker holds the marker for milliseconds; one left by a crashed breaker is cleared after a while.
+    const age = Date.now() - ((await stat(marker).catch(() => undefined))?.mtimeMs ?? Date.now());
+    if (age > 10_000) await rm(marker, { force: true });
+    await new Promise((done) => setTimeout(done, 20));
+    return;
+  }
+  try {
+    const current = await lockHolder(lock);
+    if (current.stale && current.content === seen) await rm(lock, { force: true });
+  } finally {
+    await rm(marker, { force: true });
+  }
+}
+
 async function withChangeLock<T>(changeId: string, action: () => Promise<T>): Promise<T> {
   const lock = join(flowDir(), "changes", `.${changeId}.lock`);
   const depth = heldLocks.get(lock) ?? 0;
@@ -265,11 +245,9 @@ async function withChangeLock<T>(changeId: string, action: () => Promise<T>): Pr
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
-      const holder = Number((await readFile(lock, "utf8").catch(() => "")).trim());
-      const age = Date.now() - ((await stat(lock).catch(() => undefined))?.mtimeMs ?? Date.now());
-      // A crashed holder leaves its pid behind; an empty file is a holder between create and write.
-      if (holder ? !processAlive(holder) : age > 5_000) { await rm(lock, { force: true }); continue; }
-      if (Date.now() > deadline) fail(`Change ${changeId} is locked by process ${holder || "unknown"} (${lock}).`);
+      const holder = await lockHolder(lock);
+      if (holder.stale) { await breakStaleLock(lock, holder.content); continue; }
+      if (Date.now() > deadline) fail(`Change ${changeId} is locked by process ${holder.content || "unknown"} (${lock}).`);
       await new Promise((done) => setTimeout(done, 100));
     }
   }
@@ -454,7 +432,14 @@ async function readConfig(project = process.cwd()): Promise<Config> {
 async function readChange(changeId: string, project = process.cwd()): Promise<Change> {
   const path = join(changeDir(changeId, project), "state.yaml");
   if (!(await exists(path))) fail(`Unknown change: ${changeId}`);
-  return readYaml<Change>(path);
+  return migrateChange(await readYaml(path));
+}
+
+async function readAllChanges(project = process.cwd()): Promise<Change[]> {
+  const changes = join(flowDir(project), "changes");
+  if (!(await exists(changes))) return [];
+  const entries = (await readdir(changes, { withFileTypes: true })).filter((entry) => entry.isDirectory());
+  return Promise.all(entries.map(async (entry) => migrateChange(await readYaml(join(changes, entry.name, "state.yaml")))));
 }
 
 async function saveChange(change: Change, project = process.cwd()): Promise<void> {
@@ -464,56 +449,20 @@ async function saveChange(change: Change, project = process.cwd()): Promise<void
 }
 
 async function updateProjectIndex(project = process.cwd()): Promise<void> {
-  const changes = join(flowDir(project), "changes");
-  if (!(await exists(changes))) return;
-  const entries = await readdir(changes, { withFileTypes: true });
-  const active = await Promise.all(entries.filter((entry) => entry.isDirectory()).map(async (entry) => readYaml<Change>(join(changes, entry.name, "state.yaml"))));
+  if (!(await exists(join(flowDir(project), "changes")))) return;
+  const active = await readAllChanges(project);
   const index: ProjectState = {
     runtime_mode: (await exists(join(flowDir(project), "state.yaml"))) ? (await readYaml<ProjectState>(join(flowDir(project), "state.yaml"))).runtime_mode ?? "managed" : "managed",
-    active_changes: active.map((change) => ({ change_id: change.change_id, state: change.state, updated_at: change.updated_at })),
+    active_changes: active.map((change) => ({ change_id: change.change_id, status: describeChange(change), updated_at: change.updated_at })),
     recent_events: active.flatMap((change) => change.history.slice(-3).map((event) => ({ ...event, change_id: change.change_id }))).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 20),
   };
   await writeYaml(join(flowDir(project), "state.yaml"), index);
-}
-
-function record(change: Change, event: string, detail?: string): void {
-  change.history.push({ at: now(), event, ...(detail ? { detail } : {}) });
 }
 
 function taskPrompt(task: Task): string {
   const inputs = task.inputs.map((input) => `.specflow/changes/${task.change_id}/${input}`).join("、");
   const readOnly = task.role === "subagent" ? "这是只读辅助任务，不得修改任何项目文件、创建 subagent 或推进状态。" : "";
   return `你正在执行 SpecFlow 工作单。角色：${task.role}${task.subagent_role ? `（${task.subagent_role}）` : ""}。任务包：.specflow/changes/${task.change_id}/handoffs/${task.task_id}.yaml。输入：${inputs}。允许修改：${task.allowed_paths.join("、") || "无"}。${readOnly}禁止创建 subagent。完成后创建 .specflow/changes/${task.change_id}/handoffs/${task.task_id}.result.yaml，字段：task_id: ${task.task_id}、lease_id: ${task.lease_id}、outcome（completed | blocked | needs_decision）、summary、evidence.changed_files、evidence.test_results（implementer completed 时两者必填）、unresolved_issues${task.role === "reviewer" ? "、verdict（pass | repair | escalation）、category（repair/escalation 时必填，取 QA 报告模板中的分类）" : ""}；reviewer 还必须填写 .specflow/changes/${task.change_id}/reviews/${task.task_id}.md。遇到需求歧义、架构/安全风险或权限外工作时写 needs_decision 并停止。`;
-}
-
-function getSpec(change: Change, specId: string): SpecItem {
-  const spec = change.specs.find((item) => item.id === specId);
-  if (!spec) fail(`Unknown spec ${specId} in change ${change.change_id}`);
-  return spec;
-}
-
-function nextReadySpec(change: Change): SpecItem | undefined {
-  return change.specs.find((spec) => spec.state === "todo" && spec.depends_on.every((dependency) => getSpec(change, dependency).state === "qa_passed"));
-}
-
-function transitionToReady(change: Change, sequential = true): void {
-  const ready = change.specs.filter((spec) => spec.state === "todo" && spec.depends_on.every((dependency) => getSpec(change, dependency).state === "qa_passed"));
-  if (ready.length) {
-    const candidates = sequential ? ready.slice(0, 1) : ready;
-    for (const spec of candidates) {
-      spec.state = "ready";
-      record(change, "spec_ready", spec.id);
-    }
-    change.state = "ready";
-    return;
-  }
-  if (change.specs.length > 0 && change.specs.every((spec) => spec.state === "qa_passed")) {
-    change.state = "awaiting_archive_approval";
-    record(change, "archive_ready");
-    return;
-  }
-  change.state = "blocked";
-  record(change, "blocked", "No runnable spec; check dependencies.");
 }
 
 function requirementsInSection(markdown: string, section: string): Requirement[] {
@@ -646,13 +595,9 @@ function expireLeases(change: Change, preserveLeaseId?: string): void {
   for (const lease of expired) {
     if (lease.spec_id && lease.previous_spec_state) {
       const spec = change.specs.find((item) => item.id === lease.spec_id);
-      if (spec && ["implementing", "reviewing"].includes(spec.state)) spec.state = lease.previous_spec_state;
+      if (spec?.state === "implementing") moveSpec(spec, lease.previous_spec_state);
     }
     record(change, "lease_expired", `${lease.id}:${lease.task_id}`);
-  }
-  if (!change.leases.length && change.state !== "archived") {
-    const previous = [...expired].reverse().find((lease) => lease.previous_change_state)?.previous_change_state;
-    if (previous) change.state = previous;
   }
 }
 
@@ -685,7 +630,7 @@ Usage:
   specflow next [change-id] [--json]
   specflow validate [change-id]
   specflow approve <change-id>
-  specflow resolve <change-id> <previous|planning|ready|repairing|cancelled> [--reason <text>]
+  specflow resolve <change-id> [--spec <spec-id>] <previous|planning|ready|repairing|reviewing|cancelled> [--reason <text>]
   specflow reopen-qa <change-id> --spec <spec-id> --reason <text> --confirm
   specflow dispatch <change-id> <planner|implementer|reviewer> [--spec <spec-id>] [--allow-fallback]
   specflow dispatch-subagent <change-id> <codebase_researcher|test_auditor|independent_reviewer> [--spec <spec-id>] [--task <text>]
@@ -717,11 +662,8 @@ async function commandInit(target = process.cwd()): Promise<void> {
 async function commandNew(changeId: string, prds: string[], labels: string[]): Promise<void> {
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(changeId)) fail("change-id must be lowercase kebab-case.");
   const config = await readConfig();
-  const changesDir = join(flowDir(), "changes");
-  if (config.execution?.max_active_changes !== undefined && await exists(changesDir)) {
-    const entries = await readdir(changesDir, { withFileTypes: true });
-    const active = await Promise.all(entries.filter((entry) => entry.isDirectory()).map((entry) => readYaml<Change>(join(changesDir, entry.name, "state.yaml"))));
-    const activeCount = active.filter((change) => !["archived", "cancelled"].includes(change.state)).length;
+  if (config.execution?.max_active_changes !== undefined) {
+    const activeCount = (await readAllChanges()).filter((change) => !["archived", "cancelled"].includes(change.phase)).length;
     if (activeCount >= config.execution.max_active_changes) fail(`Cannot create change: max_active_changes (${config.execution.max_active_changes}) reached.`);
   }
   const dir = changeDir(changeId);
@@ -738,7 +680,7 @@ async function commandNew(changeId: string, prds: string[], labels: string[]): P
   ]) await writeFile(join(dir, target), (await readFile(join(templatesDir, source), "utf8")).replaceAll("<change-id>", changeId));
   const proposal = join(dir, "proposal.md");
   if (prds.length) await writeFile(proposal, `${await readFile(proposal, "utf8")}\n## Input PRDs\n\n${prds.map((prd) => `- ${prd}`).join("\n")}\n`);
-  const change: Change = { change_id: changeId, state: "planning", created_at: now(), updated_at: now(), specs: [], leases: [], history: [], ...(labels.length ? { labels } : {}) };
+  const change: Change = { change_id: changeId, phase: "planning", created_at: now(), updated_at: now(), specs: [], leases: [], history: [], ...(labels.length ? { labels } : {}) };
   record(change, "change_created", prds.length ? `PRDs: ${prds.join(", ")}` : "No PRD supplied");
   await saveChange(change);
   console.log(`Created change ${changeId} at ${relative(process.cwd(), dir)}`);
@@ -747,7 +689,7 @@ async function commandNew(changeId: string, prds: string[], labels: string[]): P
 async function commandAddSpec(changeId: string, specId: string, title: string, dependencies: string[], paths: string[]): Promise<void> {
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(specId)) fail("spec-id must be lowercase kebab-case.");
   const change = await readChange(changeId);
-  if (change.state !== "planning") fail(`Specs can only be added while planning (currently ${change.state}).`);
+  if (change.phase !== "planning") fail(`Specs can only be added while planning (currently ${change.phase}).`);
   if (change.specs.some((spec) => spec.id === specId)) fail(`Spec ${specId} already exists.`);
   for (const dependency of dependencies) getSpec(change, dependency);
   const specPath = join(changeDir(changeId), "specs", `${specId}.md`);
@@ -765,7 +707,7 @@ async function commandAddPath(changeId: string, specId: string, paths: string[],
   if (!paths.length) fail("add-path requires at least one --path.");
   const config = await readConfig();
   const change = await readChange(changeId);
-  if (["archived", "cancelled"].includes(change.state)) fail(`Cannot change scope in state ${change.state}.`);
+  if (["archived", "cancelled"].includes(change.phase)) fail(`Cannot change scope in phase ${change.phase}.`);
   const spec = getSpec(change, specId);
   if (spec.state === "qa_passed") fail(`Spec ${specId} already passed QA; reopen it first.`);
   // A spec without its own paths uses the configured default; widening keeps that default instead of replacing it.
@@ -789,7 +731,8 @@ async function commandAddPath(changeId: string, specId: string, paths: string[],
 async function commandSubmitPlan(changeId: string): Promise<void> {
   const config = await readConfig();
   const change = await readChange(changeId);
-  if (change.state !== "planning") fail(`Cannot submit a plan in state ${change.state}.`);
+  if (change.phase !== "planning") fail(`Cannot submit a plan in phase ${change.phase}.`);
+  if (change.hold) fail(`Cannot submit a plan while the change is ${change.hold.kind}; resolve it first.`);
   if (!change.specs.length) fail("Cannot submit a plan without specs.");
   const dir = changeDir(changeId);
   await assertDesignReady(dir);
@@ -799,7 +742,7 @@ async function commandSubmitPlan(changeId: string): Promise<void> {
       : await exists(join(dir, `${required}.md`));
     if (!present) fail(`Cannot submit plan: missing required artifact ${required}.`);
   }
-  change.state = "awaiting_plan_approval";
+  setPhase(change, "awaiting_plan_approval");
   record(change, "plan_submitted");
   await saveChange(change);
   console.log(`Submitted ${changeId} for plan approval.`);
@@ -812,7 +755,7 @@ async function commandStatus(changeId?: string): Promise<void> {
   for (const id of ids) {
     const change = await readChange(id);
     const summary = change.specs.length ? change.specs.map((spec) => `${spec.id}:${spec.state}`).join(", ") : "no specs yet";
-    console.log(`${change.change_id}  ${change.state}  ${summary}`);
+    console.log(`${change.change_id}  ${describeChange(change)}  ${summary}`);
   }
 }
 
@@ -852,13 +795,15 @@ function nextActions(source: Change, config: Config, alive = new Set<string>()):
   for (const lease of expired) {
     actions.push({ kind: "operator", spec_id: lease.spec_id, task_id: lease.task_id, detail: `Lease for ${label(lease)} task ${lease.task_id} expired ${relativeTime(lease.expires_at)}. If its worker finished, import the result now; the next dispatch reclaims the lease and rejects that result afterwards.` });
   }
-  if (["archived", "cancelled"].includes(change.state)) return { change, expired, actions };
+  if (["archived", "cancelled"].includes(change.phase)) return { change, expired, actions };
   for (const lease of change.leases) {
     actions.push({ kind: "wait", spec_id: lease.spec_id, task_id: lease.task_id, detail: `Wait for ${label(lease)} task ${lease.task_id} (lease expires ${relativeTime(lease.expires_at)}); import its result when the worker reports.`, command: `specflow import-result ${c} ${lease.task_id} .specflow/changes/${c}/handoffs/${lease.task_id}.result.yaml` });
   }
-  const resolveCommand = `specflow resolve ${c} <previous|planning|ready|repairing|cancelled> --reason "<decision>"`;
-  switch (change.state) {
-    case "draft":
+  if (change.hold) {
+    actions.push({ kind: "human", detail: `Change is ${change.hold.kind}${change.hold.reason ? `: ${change.hold.reason}` : ""}. A human decides, then the operator records it.`, command: `specflow resolve ${c} <previous|planning|cancelled> --reason "<decision>"` });
+    return { change, expired, actions };
+  }
+  switch (change.phase) {
     case "planning":
       if (change.leases.some((lease) => lease.role === "planner")) break;
       if (!change.specs.length) actions.push({ kind: "dispatch", detail: "No specs yet: dispatch the planner to write proposal, Delta Specs and tasks.", command: `specflow dispatch ${c} planner` });
@@ -867,17 +812,11 @@ function nextActions(source: Change, config: Config, alive = new Set<string>()):
     case "awaiting_plan_approval":
       actions.push({ kind: "human", detail: "Plan is waiting for human approval.", command: `specflow approve ${c}` });
       break;
-    case "decision_required":
-    case "blocked": {
-      const cause = [...change.history].reverse().find((event) => ["decision_required", "task_blocked", "blocked"].includes(event.event));
-      actions.push({ kind: "human", detail: `Change is ${change.state}${cause?.detail ? `: ${cause.detail}` : ""}${change.resume_state ? ` (resume_state: ${change.resume_state})` : ""}. A human decides, then the operator records it.`, command: resolveCommand });
-      break;
-    }
     case "awaiting_archive_approval":
       actions.push({ kind: "operator", detail: "All specs passed QA: run the full checks, record real results in test_report.md, then validate.", command: `specflow validate ${c}` });
       actions.push({ kind: "human", detail: "After human acceptance, archive merges the Delta Specs into System Specs.", command: `specflow archive ${c}` });
       break;
-    default: {
+    case "executing": {
       const max = config.execution?.max_parallel_workers;
       let free = max === undefined ? Number.POSITIVE_INFINITY : max - change.leases.length;
       let deferred = 0;
@@ -888,6 +827,10 @@ function nextActions(source: Change, config: Config, alive = new Set<string>()):
         else if (spec.state === "repairing") action = { kind: "dispatch", spec_id: spec.id, detail: `Dispatch a repair round for ${spec.id} (attempt ${spec.qa_attempts}); fix only the findings in ${spec.qa_report ?? "the latest QA report"}.`, command: `specflow dispatch ${c} implementer --spec ${spec.id}` };
         else if (spec.state === "reviewing") action = { kind: "dispatch", spec_id: spec.id, detail: `Dispatch the reviewer for ${spec.id}.`, command: `specflow dispatch ${c} reviewer --spec ${spec.id}` };
         else if (spec.state === "implementing") action = { kind: "anomaly", spec_id: spec.id, detail: `Spec ${spec.id} is implementing without a lease; inspect state.yaml history before dispatching.` };
+        else if (spec.state === "decision_required" || spec.state === "blocked") {
+          const cause = [...change.history].reverse().find((event) => ["decision_required", "task_blocked"].includes(event.event) && event.detail?.startsWith(`${spec.id}:`));
+          action = { kind: "human", spec_id: spec.id, detail: `Spec ${spec.id} is ${spec.state}${cause?.detail ? ` (${cause.detail.slice(spec.id.length + 1).trim()})` : ""}; previous resumes ${spec.resume_state ?? "?"}. A human decides, then the operator records it.`, command: `specflow resolve ${c} --spec ${spec.id} <previous|ready|repairing|reviewing|planning|cancelled> --reason "<decision>"` };
+        }
         if (!action) continue;
         if (action.kind === "dispatch" && free <= 0) { deferred += 1; continue; }
         if (action.kind === "dispatch") free -= 1;
@@ -897,8 +840,8 @@ function nextActions(source: Change, config: Config, alive = new Set<string>()):
       if (!actions.length) {
         const waiting = change.specs.filter((spec) => spec.state === "todo").map((spec) => `${spec.id} (needs ${spec.depends_on.join(", ") || "nothing"})`);
         actions.push({ kind: "anomaly", detail: change.specs.length && change.specs.every((spec) => spec.state === "qa_passed")
-          ? `All specs passed QA but the change is still ${change.state}; inspect state.yaml.`
-          : `No runnable spec in state ${change.state}.${waiting.length ? ` Waiting on dependencies: ${waiting.join("; ")}.` : ""}` });
+          ? "All specs passed QA but the change is still executing; inspect state.yaml."
+          : `No runnable spec.${waiting.length ? ` Waiting on dependencies: ${waiting.join("; ")}.` : ""}` });
       }
     }
   }
@@ -916,11 +859,11 @@ async function commandNext(changeId: string | undefined, json: boolean): Promise
   const results = await Promise.all(ids.map(async (id) => {
     const source = await readChange(id);
     const { change, actions } = nextActions(source, config, await liveOverdueLeases(source));
-    return { change_id: change.change_id, state: change.state, actions };
+    return { change_id: change.change_id, phase: change.phase, ...(change.hold ? { hold: change.hold } : {}), status: describeChange(change), actions };
   }));
   if (json) return console.log(JSON.stringify(changeId ? results[0] : results, null, 2));
   if (!results.length) return console.log("No active changes.");
-  console.log(results.map((result) => [`${result.change_id}  ${result.state}`, ...formatActions(result.actions)].join("\n")).join("\n\n"));
+  console.log(results.map((result) => [`${result.change_id}  ${result.status}`, ...formatActions(result.actions)].join("\n")).join("\n\n"));
 }
 
 async function commandBrief(changeId: string | undefined, eventCount: number): Promise<void> {
@@ -932,7 +875,7 @@ async function commandBrief(changeId: string | undefined, eventCount: number): P
     const source = await readChange(id);
     const alive = await liveOverdueLeases(source);
     const { change, expired, actions } = nextActions(source, config, alive);
-    const lines = [`# ${change.change_id}  state: ${change.state}  updated ${relativeTime(source.updated_at)}${change.labels?.length ? `  labels: ${change.labels.join(", ")}` : ""}`];
+    const lines = [`# ${change.change_id}  phase: ${describeChange(change)}  updated ${relativeTime(source.updated_at)}${change.labels?.length ? `  labels: ${change.labels.join(", ")}` : ""}`];
     const passed = change.specs.filter((spec) => spec.state === "qa_passed").length;
     lines.push("", `Specs (${passed}/${change.specs.length} qa_passed)`);
     const width = Math.max(0, ...change.specs.map((spec) => spec.id.length));
@@ -967,14 +910,14 @@ async function commandValidate(changeId?: string): Promise<void> {
   const errors: string[] = [];
   for (const id of ids) {
     const change = await readChange(id);
-    if (!change.change_id || !change.state || !Array.isArray(change.specs)) errors.push(`${id}: malformed state.yaml`);
+    if (!change.change_id || !change.phase || !Array.isArray(change.specs)) errors.push(`${id}: malformed state.yaml`);
     for (const spec of change.specs) for (const dependency of spec.depends_on) if (!change.specs.some((other) => other.id === dependency)) errors.push(`${id}/${spec.id}: missing dependency ${dependency}`);
     for (const file of (await readdir(join(changeDir(id), "specs"))).filter((entry) => entry.endsWith(".md"))) {
       if (!hasDeltaRequirements(parseDelta(await readFile(join(changeDir(id), "specs", file), "utf8")))) errors.push(`${id}/${file}: no recognized Delta Spec requirements; use ADDED, MODIFIED, or REMOVED Requirements sections`);
     }
-    if (["implementing", "reviewing", "repairing"].includes(change.state) && !change.leases.length && change.state === "implementing") errors.push(`${id}: implementing without a lease`);
-    if (change.state === "awaiting_plan_approval") for (const required of config.artifacts?.required_before_implementation ?? []) if (required === "delta_spec" ? !(await readdir(join(changeDir(id), "specs"))).length : !(await exists(join(changeDir(id), `${required}.md`)))) errors.push(`${id}: missing required artifact ${required}`);
-    if (change.state === "awaiting_archive_approval") errors.push(...(await archiveArtifactErrors(change, config, changeDir(id))).map((error) => `${id}: ${error}`));
+    for (const spec of change.specs) if (spec.state === "implementing" && !change.leases.some((lease) => lease.spec_id === spec.id)) errors.push(`${id}/${spec.id}: implementing without a lease`);
+    if (change.phase === "awaiting_plan_approval") for (const required of config.artifacts?.required_before_implementation ?? []) if (required === "delta_spec" ? !(await readdir(join(changeDir(id), "specs"))).length : !(await exists(join(changeDir(id), `${required}.md`)))) errors.push(`${id}: missing required artifact ${required}`);
+    if (change.phase === "awaiting_archive_approval") errors.push(...(await archiveArtifactErrors(change, config, changeDir(id))).map((error) => `${id}: ${error}`));
   }
   if (errors.length) fail(`Validation failed:\n${errors.map((error) => `- ${error}`).join("\n")}`);
   console.log(`Validation passed${changeId ? ` for ${changeId}` : ""}.`);
@@ -983,44 +926,70 @@ async function commandValidate(changeId?: string): Promise<void> {
 async function commandApprove(changeId: string): Promise<void> {
   const config = await readConfig();
   const change = await readChange(changeId);
-  if (change.state !== "awaiting_plan_approval") fail(`Cannot approve change in state ${change.state}. Planner must first submit a plan for approval.`);
+  if (change.phase !== "awaiting_plan_approval") fail(`Cannot approve change in phase ${change.phase}. Planner must first submit a plan for approval.`);
   if (!change.specs.length) fail("Cannot approve a plan without specs. Add specs to state.yaml first.");
-  transitionToReady(change, config.execution?.sequential_specs ?? true);
+  setPhase(change, "executing");
   record(change, "plan_approved");
+  promoteReadySpecs(change, config.execution?.sequential_specs ?? true);
   await saveChange(change);
-  console.log(`Approved ${changeId}; state is now ${change.state}.`);
+  console.log(`Approved ${changeId}; ready: ${change.specs.filter((spec) => spec.state === "ready").map((spec) => spec.id).join(", ") || "none"}.`);
 }
 
-async function commandResolve(changeId: string, target: string, reason: string): Promise<void> {
+async function commandResolve(changeId: string, target: string, reason: string, specId?: string): Promise<void> {
   const config = await readConfig();
-  const allowed = ["previous", "planning", "ready", "repairing", "cancelled"];
+  const allowed = ["previous", "planning", "ready", "repairing", "reviewing", "cancelled"];
   if (!allowed.includes(target)) fail(`resolve target must be one of: ${allowed.join(", ")}.`);
   const change = await readChange(changeId);
-  if (!["blocked", "decision_required"].includes(change.state)) fail(`Can only resolve blocked or decision_required changes (currently ${change.state}).`);
-  let resolvedTarget = target === "previous" ? change.resume_state ?? fail("No previous state was recorded.") : target as ChangeState;
-  for (const spec of change.specs) {
-    if (spec.state === "implementing" && !change.leases.some((lease) => lease.spec_id === spec.id)) {
-      spec.state = "ready";
-      record(change, "spec_released", `${spec.id}: implementing without a lease`);
+  // Find what waits on the human: the named spec, the change itself, or the only held spec.
+  let spec: SpecItem | undefined;
+  if (specId) {
+    spec = getSpec(change, specId);
+    if (!["decision_required", "blocked"].includes(spec.state)) fail(`Spec ${specId} is not waiting on a decision (${spec.state}).`);
+  } else if (!change.hold) {
+    const held = heldSpecs(change);
+    if (held.length > 1) fail(`Several specs wait on a decision (${held.map((item) => item.id).join(", ")}); pass --spec <spec-id>.`);
+    spec = held[0] ?? fail(`Nothing to resolve: ${changeId} has no change or spec waiting on a decision.`);
+  }
+  // A spec left implementing without a lease has no worker; give it back before applying the decision.
+  for (const item of change.specs) {
+    if (item.state === "implementing" && !change.leases.some((lease) => lease.spec_id === item.id)) {
+      moveSpec(item, "ready");
+      record(change, "spec_released", `${item.id}: implementing without a lease`);
     }
   }
-  if (resolvedTarget === "implementing" && !change.leases.length) resolvedTarget = "ready";
-  if (resolvedTarget === "repairing" && !change.specs.some((spec) => spec.state === "repairing")) {
-    // A human answering a reviewer escalation with "send it back" returns the reviewed spec to its implementer.
-    for (const spec of change.specs) {
-      if (spec.state === "reviewing" && !change.leases.some((lease) => lease.spec_id === spec.id)) {
-        spec.state = "repairing";
-        record(change, "spec_returned_to_implementer", spec.id);
+  const subject = spec ? `${spec.id}: ` : "";
+  if (target === "cancelled" || target === "planning") {
+    if (change.leases.length) fail(`Cannot return ${changeId} to ${target} while tasks are running (${change.leases.map((lease) => lease.task_id).join(", ")}).`);
+    if (target === "planning") {
+      // Replanning restarts every spec that has not passed QA from the revised plan.
+      for (const item of change.specs) if (item.state !== "qa_passed" && item.state !== "todo") moveSpec(item, "todo");
+    }
+    setPhase(change, target);
+  } else if (spec) {
+    const resume = target === "previous" ? spec.resume_state ?? fail(`No previous state was recorded for ${spec.id}.`) : target as SpecState;
+    if (!["ready", "repairing", "reviewing"].includes(resume)) fail(`Cannot resume spec ${spec.id} to ${resume}.`);
+    // Only a spec paused during or after review has an implementation to review.
+    if (resume === "reviewing" && !["reviewing", "repairing"].includes(spec.resume_state ?? "")) fail(`Cannot resume spec ${spec.id} to reviewing: it was paused before its implementation finished (resumes ${spec.resume_state ?? "?"}).`);
+    moveSpec(spec, resume);
+  } else if (target !== "previous") {
+    // A change-level hold from before phases existed: apply the decision to the specs as the old runtime did.
+    if (change.phase !== "executing") fail(`Target ${target} needs an executing change (currently ${change.phase}).`);
+    if (target === "repairing") {
+      // A human answering a reviewer escalation with "send it back" returns the reviewed spec to its implementer.
+      for (const item of change.specs) {
+        if (item.state === "reviewing" && !change.leases.some((lease) => lease.spec_id === item.id)) {
+          moveSpec(item, "repairing");
+          record(change, "spec_returned_to_implementer", item.id);
+        }
       }
+      if (!change.specs.some((item) => item.state === "repairing")) fail("Cannot resolve to repairing without a spec to repair.");
     }
   }
-  if (resolvedTarget === "repairing" && !change.specs.some((spec) => spec.state === "repairing")) fail("Cannot resolve to repairing without a spec in repairing state.");
-  if (resolvedTarget === "ready" && !change.specs.some((spec) => spec.state === "ready")) transitionToReady(change, config.execution?.sequential_specs ?? true);
-  else change.state = resolvedTarget;
-  change.resume_state = undefined;
-  record(change, "human_resolution", `${resolvedTarget}${reason ? `: ${reason}` : ""}`);
+  delete change.hold;
+  if (change.phase === "executing") promoteReadySpecs(change, config.execution?.sequential_specs ?? true);
+  record(change, "human_resolution", `${subject}${target}${reason ? `: ${reason}` : ""}`);
   await saveChange(change);
-  console.log(`Resolved ${changeId} to ${change.state}.`);
+  console.log(`Resolved ${spec ? `${spec.id} in ` : ""}${changeId}: ${describeChange(change)}${spec && change.phase === "executing" ? `, ${spec.id} is ${spec.state}` : ""}.`);
 }
 
 async function commandReopenQa(changeId: string, specId: string, reason: string, confirmed: boolean): Promise<void> {
@@ -1028,26 +997,16 @@ async function commandReopenQa(changeId: string, specId: string, reason: string,
   if (!reason.trim()) fail("Reopening QA requires a nonempty --reason.");
   if (!specId) fail("Reopening QA requires --spec <spec-id>.");
   const change = await readChange(changeId);
-  if (change.state !== "awaiting_archive_approval") fail(`Cannot reopen QA in state ${change.state}.`);
+  if (change.phase !== "awaiting_archive_approval") fail(`Cannot reopen QA in phase ${change.phase}.`);
   const spec = getSpec(change, specId);
   if (spec.state !== "qa_passed") fail(`Cannot reopen QA for spec ${specId} in state ${spec.state}.`);
   if (change.leases.length) fail("Cannot reopen QA while leases are active.");
   record(change, "qa_reopened", JSON.stringify({ spec: specId, reason: reason.trim(), previous_qa_report: spec.qa_report ?? null }));
   spec.qa_report = null;
-  spec.state = "repairing";
-  change.state = "repairing";
-  spec.updated_at = now();
-  change.updated_at = spec.updated_at;
-  const statePath = join(changeDir(changeId), "state.yaml");
-  const tempPath = `${statePath}.${id("reopen")}.tmp`;
-  try {
-    await writeYaml(tempPath, change);
-    await rename(tempPath, statePath);
-  } finally {
-    await rm(tempPath, { force: true });
-  }
-  await updateProjectIndex();
-  console.log(`Reopened QA for ${specId} in ${changeId}; state is repairing.`);
+  moveSpec(spec, "repairing");
+  setPhase(change, "executing");
+  await saveChange(change);
+  console.log(`Reopened QA for ${specId} in ${changeId}; ${specId} is repairing.`);
 }
 
 async function commandDispatch(changeId: string, role: Role, specId?: string, allowFallback = false): Promise<void> {
@@ -1057,8 +1016,10 @@ async function commandDispatch(changeId: string, role: Role, specId?: string, al
   await settleLeases(change, config);
   const maxWorkers = config.execution?.max_parallel_workers;
   if (maxWorkers !== undefined && change.leases.length >= maxWorkers) fail(`Cannot dispatch: max_parallel_workers (${maxWorkers}) reached.`);
+  if (change.hold) fail(`Cannot dispatch while ${changeId} is ${change.hold.kind}; resolve it first.`);
   let spec: SpecItem | undefined;
   if (role !== "planner") {
+    if (change.phase !== "executing") fail(`Cannot dispatch the ${role} while the change is ${change.phase}.`);
     if (!specId) fail(`--spec is required for ${role}.`);
     spec = getSpec(change, specId);
     if (role === "implementer") await assertDesignReady(changeDir(changeId));
@@ -1066,7 +1027,7 @@ async function commandDispatch(changeId: string, role: Role, specId?: string, al
     if (role === "reviewer" && spec.state !== "reviewing") fail(`Spec ${spec.id} is not ready for review (${spec.state}).`);
     ensureNoActiveLease(change, spec.id);
   } else {
-    if (change.state !== "planning") fail(`Planner can only be dispatched while planning (currently ${change.state}).`);
+    if (change.phase !== "planning") fail(`Planner can only be dispatched while planning (currently ${change.phase}).`);
     ensureNoActiveLease(change);
   }
   const route = resolveRoute(config, change, role);
@@ -1132,11 +1093,10 @@ async function commandDispatch(changeId: string, role: Role, specId?: string, al
     id: leaseId,
     task_id: taskId,
     role,
-    ...(spec ? { spec_id: spec.id, previous_spec_state: spec.state, previous_change_state: change.state } : {}),
+    ...(spec ? { spec_id: spec.id, previous_spec_state: spec.state } : {}),
     expires_at: expires,
   });
-  if (role === "implementer" && spec) { spec.state = "implementing"; change.state = "implementing"; }
-  if (role === "reviewer" && spec) change.state = "reviewing";
+  if (role === "implementer" && spec) moveSpec(spec, "implementing");
   record(change, "task_dispatched", `${role}:${taskId}${spec ? `:${spec.id}` : ""}:route=${route}`);
   if (!baseline) record(change, "scope_unchecked", `${taskId}: not a git worktree; import cannot verify allowed_paths`);
   if (role === "reviewer") await cp(join(templatesDir, "qa-report.template.md"), join(changeDir(changeId), "reviews", `${taskId}.md`));
@@ -1263,18 +1223,23 @@ async function commandImportResult(changeId: string, taskId: string, resultPath:
   if (conflictingLease) fail(`Cannot import result while newer conflicting lease ${conflictingLease.id} is active.`);
   await assertTaskScope(change, task, config);
   if (Date.parse(matchingLease!.expires_at) <= Date.now()) record(change, "late_result_imported", `${task.lease_id}:${taskId}`);
+  const sequential = config.execution?.sequential_specs ?? true;
   if (result.outcome === "blocked" || result.outcome === "needs_decision") {
-    // A paused implementer gives its spec back; otherwise the spec stays "implementing" without a lease and cannot be redispatched.
-    const pausedSpec = task.role === "implementer" && task.target_spec ? getSpec(change, task.target_spec) : undefined;
-    if (pausedSpec?.state === "implementing") pausedSpec.state = matchingLease!.previous_spec_state ?? "ready";
-    change.resume_state = pausedSpec ? matchingLease!.previous_change_state ?? "ready" : change.state;
-    change.state = result.outcome === "blocked" ? "blocked" : "decision_required";
-    record(change, result.outcome === "blocked" ? "task_blocked" : "decision_required", result.summary);
+    const kind = result.outcome === "blocked" ? "blocked" : "decision_required";
+    const reason = result.summary ?? result.outcome;
+    if (task.role === "subagent") record(change, "subagent_blocked", `${task.subagent_role}:${taskId}: ${reason}`);
+    else if (task.target_spec) {
+      // The pause belongs to the spec: the implementer gives it back, a reviewer leaves it to be re-reviewed.
+      const spec = getSpec(change, task.target_spec);
+      holdSpec(change, spec, kind, task.role === "implementer" ? matchingLease!.previous_spec_state ?? "ready" : "reviewing", reason);
+    } else {
+      change.hold = { kind, reason };
+      record(change, kind === "blocked" ? "task_blocked" : "decision_required", reason);
+    }
   }
   else if (task.role === "implementer") {
     const spec = getSpec(change, task.target_spec!);
-    spec.state = "reviewing";
-    change.state = "reviewing";
+    moveSpec(spec, "reviewing");
     record(change, "implementation_completed", spec.id);
   } else if (task.role === "subagent") {
     record(change, "subagent_completed", `${task.subagent_role}:${taskId}`);
@@ -1289,25 +1254,29 @@ async function commandImportResult(changeId: string, taskId: string, resultPath:
     if (stated[0] !== verdict) fail(`QA report verdict ${stated[0]} does not match result verdict ${verdict}.`);
     await assertDesignQa(changeDir(changeId), reportPath);
     spec.qa_report = relative(changeDir(changeId), reportPath);
-    if (verdict === "pass") { spec.state = "qa_passed"; record(change, "qa_passed", spec.id); transitionToReady(change, config.execution?.sequential_specs ?? true); }
-    else if (verdict === "repair") {
+    if (verdict === "pass") {
+      moveSpec(spec, "qa_passed");
+      record(change, "qa_passed", spec.id);
+      promoteReadySpecs(change, sequential);
+      completeIfAllPassed(change);
+    } else if (verdict === "repair") {
       const repair = config.quality?.auto_repair;
       const category = result.category ?? "unclassified";
       const escalates = (repair?.escalate_for ?? []).includes(category);
       const allowed = !escalates && repair?.enabled && (repair.only_for ?? []).includes(category);
-      if (!allowed || spec.qa_attempts >= (repair?.max_attempts ?? 0)) { change.resume_state = change.state; change.state = "decision_required"; record(change, "decision_required", `${spec.id}:${allowed ? "repeated_failure" : category}`); }
-      else { spec.qa_attempts += 1; spec.state = "repairing"; change.state = "repairing"; record(change, "repair_dispatched", `${spec.id}:attempt-${spec.qa_attempts}`); }
-    } else { change.resume_state = change.state; change.state = "decision_required"; record(change, "decision_required", `${spec.id}:${result.category ?? "review_escalation"}`); }
-  } else { change.state = "awaiting_plan_approval"; record(change, "plan_submitted"); }
+      if (!allowed || spec.qa_attempts >= (repair?.max_attempts ?? 0)) holdSpec(change, spec, "decision_required", "repairing", allowed ? "repeated_failure" : category);
+      else { spec.qa_attempts += 1; moveSpec(spec, "repairing"); record(change, "repair_dispatched", `${spec.id}:attempt-${spec.qa_attempts}`); }
+    } else holdSpec(change, spec, "decision_required", "reviewing", result.category ?? "review_escalation");
+  } else { setPhase(change, "awaiting_plan_approval"); record(change, "plan_submitted"); }
   const canonicalResult = join(changeDir(changeId), "handoffs", `${taskId}.result.yaml`);
   if (resolve(resultPath) !== resolve(canonicalResult)) await cp(resolve(resultPath), canonicalResult);
   leaseIndex = change.leases.findIndex((lease) => lease.id === task.lease_id);
   change.leases.splice(leaseIndex, 1);
-  const nextSpec = task.role === "reviewer" && config.execution?.auto_start_next_ready_spec && change.state === "ready"
+  const nextSpec = task.role === "reviewer" && config.execution?.auto_start_next_ready_spec && change.phase === "executing" && !change.hold
     ? change.specs.find((item) => item.state === "ready")
     : undefined;
   await saveChange(change);
-  console.log(`Imported ${task.role} result for ${taskId}; change state is now ${change.state}.`);
+  console.log(`Imported ${task.role} result for ${taskId}${task.target_spec ? `; ${task.target_spec} is ${getSpec(change, task.target_spec).state}` : ""}; change: ${describeChange(change)}.`);
   // The import stands even if the follow-up dispatch fails, so the caller can still clean up the finished worker.
   if (nextSpec) {
     try { await commandDispatch(changeId, "implementer", nextSpec.id); }
@@ -1342,7 +1311,7 @@ async function archiveArtifactErrors(change: Change, config: Config, source: str
 async function commandArchive(changeId: string): Promise<void> {
   const config = await readConfig();
   const change = await readChange(changeId);
-  if (change.state !== "awaiting_archive_approval") fail(`Cannot archive change in state ${change.state}.`);
+  if (change.phase !== "awaiting_archive_approval") fail(`Cannot archive change in phase ${change.phase}.`);
   const source = changeDir(changeId);
   const archiveErrors = await archiveArtifactErrors(change, config, source);
   if (archiveErrors.length) fail(`Cannot archive:\n${archiveErrors.map((error) => `- ${error}`).join("\n")}`);
@@ -1377,7 +1346,7 @@ async function commandArchive(changeId: string): Promise<void> {
   for (const plan of plans) await writeAtomic(join(systemSpecs, `${plan.domain}.md`), plan.output);
   const report = ["# Sync Report", "", ...plans.flatMap((plan) => plan.actions.length ? [`## ${plan.domain}`, ...plan.actions.map((action) => `- ${action}`), ""] : [`## ${plan.domain}`, "- No recognized Delta Spec requirements.", ""])].join("\n");
   await writeAtomic(join(source, "sync_report.md"), report);
-  change.state = "archived";
+  setPhase(change, "archived");
   record(change, "archive_completed", `Merged ${plans.length} Delta Spec file(s).`);
   change.updated_at = now();
   await writeYaml(join(source, "state.yaml"), change);
@@ -1439,8 +1408,11 @@ async function route(command: string | undefined, args: string[]): Promise<void>
   if (command === "approve") return commandApprove(args[0] ?? fail("approve requires <change-id>."));
   if (command === "resolve") {
     const [changeId, target, ...rest] = args;
-    const reasonAt = rest.indexOf("--reason");
-    return commandResolve(changeId ?? fail("resolve requires <change-id>."), target ?? fail("resolve requires <target>."), reasonAt >= 0 ? rest[reasonAt + 1] ?? "" : "");
+    const words = [target, ...rest];
+    const valueOf = (flag: string) => { const at = words.indexOf(flag); return at >= 0 ? words[at + 1] ?? "" : undefined; };
+    const flagValues = new Set(["--reason", "--spec"].map((flag) => words.indexOf(flag) + 1).filter((index) => index > 0));
+    const positional = words.find((word, index) => word !== undefined && !word.startsWith("--") && !flagValues.has(index));
+    return commandResolve(changeId ?? fail("resolve requires <change-id>."), positional ?? fail("resolve requires <target>."), valueOf("--reason") ?? "", valueOf("--spec"));
   }
   if (command === "dispatch") {
     const [changeId, role, ...rest] = args;
