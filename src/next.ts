@@ -1,0 +1,90 @@
+import { type Change, type Lease } from "./state.js";
+import { type Config } from "./config.js";
+import { expireLeases, renewLeases } from "./leases.js";
+
+export interface NextAction {
+  kind: "dispatch" | "wait" | "operator" | "human" | "anomaly";
+  detail: string;
+  command?: string;
+  spec_id?: string;
+  task_id?: string;
+}
+
+export function relativeTime(iso: string): string {
+  const minutes = Math.round((Date.parse(iso) - Date.now()) / 60_000);
+  const size = Math.abs(minutes);
+  const text = size >= 60 ? `${Math.floor(size / 60)}h${String(size % 60).padStart(2, "0")}m` : `${size}m`;
+  return minutes >= 0 ? `in ${text}` : `${text} ago`;
+}
+
+// Read-only: derives the operator's next steps from a copy of the change, settling leases exactly as the next
+// dispatch would (`alive` are overdue leases whose worker still runs, so they are renewed rather than expired).
+export function nextActions(source: Change, config: Config, alive = new Set<string>()): { change: Change; expired: Lease[]; actions: NextAction[] } {
+  const change = structuredClone(source);
+  renewLeases(change, alive, config, false);
+  const before = change.leases;
+  expireLeases(change);
+  const expired = before.filter((lease) => !change.leases.includes(lease));
+  const c = change.change_id;
+  const actions: NextAction[] = [];
+  const label = (lease: Lease) => `${lease.role === "subagent" ? `subagent:${lease.subagent_role ?? "?"}` : lease.role}${lease.spec_id ? `:${lease.spec_id}` : ""}`;
+  for (const lease of expired) {
+    actions.push({ kind: "operator", spec_id: lease.spec_id, task_id: lease.task_id, detail: `Lease for ${label(lease)} task ${lease.task_id} expired ${relativeTime(lease.expires_at)}. If its worker finished, import the result now; the next dispatch reclaims the lease and rejects that result afterwards.` });
+  }
+  if (["archived", "cancelled"].includes(change.phase)) return { change, expired, actions };
+  for (const lease of change.leases) {
+    actions.push({ kind: "wait", spec_id: lease.spec_id, task_id: lease.task_id, detail: `Wait for ${label(lease)} task ${lease.task_id} (lease expires ${relativeTime(lease.expires_at)}); import its result when the worker reports.`, command: `specflow import-result ${c} ${lease.task_id} .specflow/changes/${c}/handoffs/${lease.task_id}.result.yaml` });
+  }
+  if (change.hold) {
+    actions.push({ kind: "human", detail: `Change is ${change.hold.kind}${change.hold.reason ? `: ${change.hold.reason}` : ""}. A human decides, then the operator records it.`, command: `specflow resolve ${c} <previous|planning|cancelled> --reason "<decision>"` });
+    return { change, expired, actions };
+  }
+  switch (change.phase) {
+    case "planning":
+      if (change.leases.some((lease) => lease.role === "planner")) break;
+      if (!change.specs.length) actions.push({ kind: "dispatch", detail: "No specs yet: dispatch the planner to write proposal, Delta Specs and tasks.", command: `specflow dispatch ${c} planner` });
+      else actions.push({ kind: "operator", detail: "Check the planning artifacts, then submit the plan for human approval.", command: `specflow submit-plan ${c}` });
+      break;
+    case "awaiting_plan_approval":
+      actions.push({ kind: "human", detail: "Plan is waiting for human approval.", command: `specflow approve ${c}` });
+      break;
+    case "awaiting_archive_approval":
+      actions.push({ kind: "operator", detail: "All specs passed QA: run the full checks, record real results in test_report.md, then validate.", command: `specflow validate ${c}` });
+      actions.push({ kind: "human", detail: "After human acceptance, archive merges the Delta Specs into System Specs.", command: `specflow archive ${c}` });
+      break;
+    case "executing": {
+      const max = config.execution?.max_parallel_workers;
+      let free = max === undefined ? Number.POSITIVE_INFINITY : max - change.leases.length;
+      let deferred = 0;
+      for (const spec of change.specs) {
+        if (change.leases.some((lease) => lease.spec_id === spec.id)) continue;
+        let action: NextAction | undefined;
+        if (spec.state === "ready") action = { kind: "dispatch", spec_id: spec.id, detail: `Dispatch the implementer for ${spec.id}.`, command: `specflow dispatch ${c} implementer --spec ${spec.id}` };
+        else if (spec.state === "repairing") action = { kind: "dispatch", spec_id: spec.id, detail: `Dispatch a repair round for ${spec.id} (attempt ${spec.qa_attempts}); fix only the findings in ${spec.qa_report ?? "the latest QA report"}.`, command: `specflow dispatch ${c} implementer --spec ${spec.id}` };
+        else if (spec.state === "reviewing") action = { kind: "dispatch", spec_id: spec.id, detail: `Dispatch the reviewer for ${spec.id}.`, command: `specflow dispatch ${c} reviewer --spec ${spec.id}` };
+        else if (spec.state === "implementing") action = { kind: "anomaly", spec_id: spec.id, detail: `Spec ${spec.id} is implementing without a lease; inspect state.yaml history before dispatching.` };
+        else if (spec.state === "decision_required" || spec.state === "blocked") {
+          const cause = [...change.history].reverse().find((event) => ["decision_required", "task_blocked"].includes(event.event) && event.detail?.startsWith(`${spec.id}:`));
+          action = { kind: "human", spec_id: spec.id, detail: `Spec ${spec.id} is ${spec.state}${cause?.detail ? ` (${cause.detail.slice(spec.id.length + 1).trim()})` : ""}; previous resumes ${spec.resume_state ?? "?"}. A human decides, then the operator records it.`, command: `specflow resolve ${c} --spec ${spec.id} <previous|ready|repairing|reviewing|planning|cancelled> --reason "<decision>"` };
+        }
+        if (!action) continue;
+        if (action.kind === "dispatch" && free <= 0) { deferred += 1; continue; }
+        if (action.kind === "dispatch") free -= 1;
+        actions.push(action);
+      }
+      if (deferred) actions.push({ kind: "wait", detail: `${deferred} more dispatch(es) become possible when a worker finishes (max_parallel_workers: ${max}).` });
+      if (!actions.length) {
+        const waiting = change.specs.filter((spec) => spec.state === "todo").map((spec) => `${spec.id} (needs ${spec.depends_on.join(", ") || "nothing"})`);
+        actions.push({ kind: "anomaly", detail: change.specs.length && change.specs.every((spec) => spec.state === "qa_passed")
+          ? "All specs passed QA but the change is still executing; inspect state.yaml."
+          : `No runnable spec.${waiting.length ? ` Waiting on dependencies: ${waiting.join("; ")}.` : ""}` });
+      }
+    }
+  }
+  return { change, expired, actions };
+}
+
+export function formatActions(actions: NextAction[]): string[] {
+  if (!actions.length) return ["  (nothing to do)"];
+  return actions.flatMap((action) => [`  [${action.kind}] ${action.detail}`, ...(action.command ? [`      $ ${action.command}`] : [])]);
+}

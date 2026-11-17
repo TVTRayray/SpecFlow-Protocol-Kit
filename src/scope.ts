@@ -1,0 +1,165 @@
+import { stat } from "node:fs/promises";
+import { join, relative } from "node:path";
+import { type Change, record } from "./state.js";
+import { type Config } from "./config.js";
+import { changeDir } from "./store.js";
+import { type Task } from "./task.js";
+import { execFile, exists, fail, readYaml } from "./util.js";
+
+// What the worktree looked like when the task was dispatched, so import can tell which files the task changed.
+// Paths are relative to the git top level; `dirty` maps every file that already differed from `base` to its
+// blob hash (null when deleted).
+export interface ScopeBaseline {
+  base: string;
+  prefix: string;
+  dirty: Record<string, string | null>;
+}
+
+// Minimal glob: `**` spans directories, `*` and `?` stay within one segment; a plain path also covers its subtree.
+export function globMatches(glob: string, path: string): boolean {
+  if (!/[*?]/.test(glob)) return path === glob.replace(/\/+$/, "") || path.startsWith(`${glob.replace(/\/+$/, "")}/`);
+  let source = "";
+  for (let index = 0; index < glob.length; index += 1) {
+    const char = glob[index]!;
+    if (char === "*" && glob[index + 1] === "*") {
+      index += 1;
+      if (glob[index + 1] === "/") { index += 1; source += "(?:.*/)?"; } else source += ".*";
+    } else if (char === "*") source += "[^/]*";
+    else if (char === "?") source += "[^/]";
+    else source += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${source}$`).test(path);
+}
+
+export function anyGlob(globs: string[], path: string): boolean {
+  return globs.some((glob) => globMatches(glob, path));
+}
+
+export async function git(args: string[], cwd: string): Promise<string> {
+  const { stdout } = await execFile("git", ["--literal-pathspecs", ...args], { cwd, maxBuffer: 256 * 1024 * 1024 });
+  return stdout;
+}
+
+export function nulList(output: string): string[] {
+  return output.split("\0").filter(Boolean);
+}
+
+export function chunks<T>(items: T[], size = 500): T[][] {
+  const result: T[][] = [];
+  for (let index = 0; index < items.length; index += size) result.push(items.slice(index, index + size));
+  return result;
+}
+
+// Blob hashes of worktree files as `git add` would store them; null for a missing path.
+export async function worktreeBlobs(paths: string[], top: string): Promise<Record<string, string | null>> {
+  const hashes: Record<string, string | null> = {};
+  const files: string[] = [];
+  for (const path of paths) {
+    const info = await stat(join(top, path)).catch(() => undefined);
+    if (!info) hashes[path] = null;
+    else if (info.isDirectory()) hashes[path] = "directory";
+    else files.push(path);
+  }
+  for (const batch of chunks(files)) {
+    const lines = (await git(["hash-object", "--", ...batch], top)).trim().split("\n");
+    batch.forEach((path, index) => { hashes[path] = lines[index] ?? null; });
+  }
+  return hashes;
+}
+
+export async function treeBlobs(tree: string, paths: string[], top: string): Promise<Record<string, string>> {
+  const hashes: Record<string, string> = {};
+  for (const batch of chunks(paths)) {
+    for (const entry of nulList(await git(["ls-tree", "-r", "-z", tree, "--", ...batch], top))) {
+      const tab = entry.indexOf("\t");
+      hashes[entry.slice(tab + 1)] = entry.slice(0, tab).split(" ")[2] ?? "";
+    }
+  }
+  return hashes;
+}
+
+export async function scopeBaseline(project: string): Promise<ScopeBaseline | undefined> {
+  let top: string;
+  try { top = (await git(["rev-parse", "--show-toplevel"], project)).trim(); } catch { return undefined; }
+  const base = (await git(["rev-parse", "--verify", "--quiet", "HEAD"], top).catch(() => "")).trim()
+    || (await git(["hash-object", "-t", "tree", "/dev/null"], top)).trim();
+  const entries = nulList(await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], top));
+  const dirty: string[] = [];
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    dirty.push(entry.slice(3));
+    if (/^[RC]/.test(entry)) dirty.push(entries[++index] ?? "");
+  }
+  return { base, prefix: relative(top, project), dirty: await worktreeBlobs(dirty.filter(Boolean), top) };
+}
+
+// Project-relative paths whose content differs from what they held at dispatch time.
+export async function changedSinceBaseline(baseline: ScopeBaseline, project: string): Promise<string[]> {
+  const top = (await git(["rev-parse", "--show-toplevel"], project)).trim();
+  const candidates = [...new Set([
+    ...nulList(await git(["diff", "--name-only", "-z", "--no-renames", baseline.base], top)),
+    ...nulList(await git(["ls-files", "--others", "--exclude-standard", "-z"], top)),
+    ...Object.keys(baseline.dirty),
+  ])];
+  const current = await worktreeBlobs(candidates, top);
+  const before = await treeBlobs(baseline.base, candidates.filter((path) => !(path in baseline.dirty)), top);
+  return candidates
+    .filter((path) => (path in baseline.dirty ? baseline.dirty[path] : before[path] ?? null) !== current[path])
+    .map((path) => relative(project, join(top, path)))
+    .sort();
+}
+
+// Files a task may always touch: its change folder, the derived project index, its own result and the change lock.
+export function runtimeOwnedPaths(task: Task): string[] {
+  const dir = `.specflow/changes/${task.change_id}`;
+  return [`${dir}/handoffs/${task.task_id}.result.yaml`, ".specflow/state.yaml", `.specflow/changes/.${task.change_id}.lock`];
+}
+
+export interface ScopeReport {
+  outside: string[];
+  derived: string[];
+  concurrent: string[];
+  exempt: string[];
+}
+
+export function checkScope(task: Task, changed: string[], config: Config, concurrentTasks: Task[]): ScopeReport {
+  const allowed = [...task.allowed_paths, ...runtimeOwnedPaths(task)];
+  const exemptGlobs = config.execution?.scope_exempt ?? [];
+  const report: ScopeReport = { outside: [], derived: [], concurrent: [], exempt: [] };
+  for (const path of changed) {
+    if (anyGlob(allowed, path)) continue;
+    if (anyGlob(exemptGlobs, path)) { report.exempt.push(path); continue; }
+    const derived = (config.execution?.derived_paths ?? []).some((rule) => globMatches(rule.path, path)
+      && changed.some((source) => source !== path && anyGlob(rule.when_changed, source) && anyGlob(allowed, source)));
+    if (derived) { report.derived.push(path); continue; }
+    // In a shared worktree another active task may own the file; it is checked when that task is imported.
+    if (concurrentTasks.some((other) => anyGlob(other.allowed_paths, path))) { report.concurrent.push(path); continue; }
+    report.outside.push(path);
+  }
+  return report;
+}
+
+// Every file the task changed since dispatch must be inside its allowed_paths (or a configured derived/exempt
+// path, or owned by another running task in the same worktree). Refuses the import otherwise.
+export async function assertTaskScope(change: Change, task: Task, config: Config): Promise<void> {
+  if (!task.scope_baseline) {
+    record(change, "scope_unchecked", `${task.task_id}: no git baseline was recorded at dispatch`);
+    console.error(`specflow: warning: task ${task.task_id} has no git baseline; its writes were not checked against allowed_paths.`);
+    return;
+  }
+  const changed = await changedSinceBaseline(task.scope_baseline, process.cwd());
+  const concurrent: Task[] = [];
+  for (const lease of change.leases) {
+    const path = join(changeDir(change.change_id), "handoffs", `${lease.task_id}.yaml`);
+    if (lease.task_id !== task.task_id && await exists(path)) concurrent.push(await readYaml<Task>(path));
+  }
+  const report = checkScope(task, changed, config, concurrent);
+  if (report.outside.length) {
+    const widen = task.role === "implementer" && task.target_spec
+      ? `, or have a human approve the scope: specflow add-path ${change.change_id} ${task.target_spec} --path '<glob>' --reason "<why>" --confirm`
+      : "";
+    fail(`Task ${task.task_id} changed files outside its allowed_paths:\n${report.outside.map((path) => `- ${path}`).join("\n")}\nRevert them${widen}; then import again.`);
+  }
+  const notes = [report.derived.length ? `derived: ${report.derived.join(", ")}` : "", report.concurrent.length ? `other tasks: ${report.concurrent.join(", ")}` : "", report.exempt.length ? `exempt: ${report.exempt.join(", ")}` : ""].filter(Boolean);
+  record(change, "scope_checked", `${task.task_id}: ${changed.length} changed file(s) in scope${notes.length ? `; ${notes.join("; ")}` : ""}`);
+}

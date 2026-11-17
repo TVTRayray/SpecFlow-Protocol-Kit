@@ -1,0 +1,255 @@
+import { cp, readFile, rm } from "node:fs/promises";
+import { join, relative, resolve } from "node:path";
+import { type Role, type SpecItem, type SubagentRole, completeIfAllPassed, describeChange, getSpec, holdSpec, moveSpec, promoteReadySpecs, record, setPhase } from "../state.js";
+import { assertDesignQa, assertDesignReady, completedArtifact, reportVerdicts } from "../artifacts.js";
+import { ADAPTERS, implementerPaths, readConfig, resolveRoute } from "../config.js";
+import { describeRuntime, hcCommand, launchHcWorker } from "../hc.js";
+import { ensureNoActiveLease, settleLeases } from "../leases.js";
+import { assertTaskScope, scopeBaseline } from "../scope.js";
+import { changeDir, readChange, saveChange } from "../store.js";
+import { type Result, type Task, taskPrompt, validateResult } from "../task.js";
+import { exists, fail, id, readYaml, templatesDir, writeYaml } from "../util.js";
+
+export async function commandDispatch(changeId: string, role: Role, specId?: string, allowFallback = false): Promise<void> {
+  if (!(["planner", "implementer", "reviewer"] as const).includes(role)) fail("role must be planner, implementer, or reviewer.");
+  const config = await readConfig();
+  const change = await readChange(changeId);
+  await settleLeases(change, config);
+  const maxWorkers = config.execution?.max_parallel_workers;
+  if (maxWorkers !== undefined && change.leases.length >= maxWorkers) fail(`Cannot dispatch: max_parallel_workers (${maxWorkers}) reached.`);
+  if (change.hold) fail(`Cannot dispatch while ${changeId} is ${change.hold.kind}; resolve it first.`);
+  let spec: SpecItem | undefined;
+  if (role !== "planner") {
+    if (change.phase !== "executing") fail(`Cannot dispatch the ${role} while the change is ${change.phase}.`);
+    if (!specId) fail(`--spec is required for ${role}.`);
+    spec = getSpec(change, specId);
+    if (role === "implementer") await assertDesignReady(changeDir(changeId));
+    if (role === "implementer" && !["ready", "repairing"].includes(spec.state)) fail(`Spec ${spec.id} is not ready for implementation (${spec.state}).`);
+    if (role === "reviewer" && spec.state !== "reviewing") fail(`Spec ${spec.id} is not ready for review (${spec.state}).`);
+    ensureNoActiveLease(change, spec.id);
+  } else {
+    if (change.phase !== "planning") fail(`Planner can only be dispatched while planning (currently ${change.phase}).`);
+    ensureNoActiveLease(change);
+  }
+  const route = resolveRoute(config, change, role);
+  const adapterName = config.agents?.[route]?.adapter ?? route;
+  if (!ADAPTERS.includes(adapterName)) fail(`Route ${route} resolves to unknown adapter ${adapterName} (expected ${ADAPTERS.join(", ")}).`);
+  const taskId = id(role);
+  const leaseId = id("lease");
+  const expires = new Date(Date.now() + (config.execution?.lease_minutes ?? 45) * 60_000).toISOString();
+  const designInputs: string[] = [];
+  if (role !== "planner") for (const artifact of ["design.md", "ux-design.md"]) if (await completedArtifact(changeDir(changeId), artifact)) designInputs.push(artifact);
+  const changeGlob = `.specflow/changes/${changeId}/**`;
+  const baseline = await scopeBaseline(process.cwd());
+  const task: Task = {
+    task_id: taskId, change_id: changeId, role, ...(spec ? { target_spec: spec.id } : {}), adapter: adapterName, lease_id: leaseId,
+    inputs: role === "planner" ? ["proposal.md"] : ["proposal.md", "tasks.md", `specs/${spec?.id}.md`, ...designInputs],
+    allowed_paths: role === "implementer" ? [...(spec?.paths?.length ? spec.paths : implementerPaths(config)), changeGlob] : [changeGlob],
+    expected_outputs: role === "reviewer" ? ["qa_report", "result"] : ["result"], test_commands: config.quality?.test_commands ?? [], next_on_success: role === "implementer" ? "reviewing" : "ready", subagents: "forbidden",
+    ...(baseline ? { scope_baseline: baseline } : {}),
+  };
+  const handoffPath = join(changeDir(changeId), "handoffs", `${taskId}.yaml`);
+  await writeYaml(handoffPath, task);
+  let fallback: string | undefined;
+  if (adapterName === "hc") {
+    try {
+      task.runtime = await launchHcWorker(task, config.hc ?? {});
+      record(change, "hc_worker_started", `${task.runtime.name}:${task.runtime.address}: ${task.runtime.command.join(" ")}${task.runtime.report_to ? ` -> ${task.runtime.report_to}` : ""}`);
+      await writeYaml(handoffPath, task);
+    } catch (error) {
+      const detail = error instanceof Error ? (error as Error & { stderr?: string }).stderr?.trim() || error.message : String(error);
+      // A silent fallback leaves an unattended manual handoff behind; take no lease unless the operator opts in.
+      if (!allowFallback) {
+        await rm(handoffPath, { force: true });
+        fail(`hc launch failed: ${detail}\nNothing was dispatched. Fix hc (is the core running?) and retry, or re-run with --allow-fallback to hand the task over manually.`);
+      }
+      fallback = `hc launch failed: ${detail}`;
+      record(change, "adapter_fallback", fallback);
+    }
+  }
+  change.leases.push({
+    id: leaseId,
+    task_id: taskId,
+    role,
+    ...(spec ? { spec_id: spec.id, previous_spec_state: spec.state } : {}),
+    expires_at: expires,
+  });
+  if (role === "implementer" && spec) moveSpec(spec, "implementing");
+  record(change, "task_dispatched", `${role}:${taskId}${spec ? `:${spec.id}` : ""}:route=${route}`);
+  if (!baseline) record(change, "scope_unchecked", `${taskId}: not a git worktree; import cannot verify allowed_paths`);
+  if (role === "reviewer") await cp(join(templatesDir, "qa-report.template.md"), join(changeDir(changeId), "reviews", `${taskId}.md`));
+  await saveChange(change);
+  if (fallback) console.error(`specflow: warning: ${fallback}; falling back to a manual handoff.`);
+  const worker = task.runtime ? ` ${describeRuntime(task.runtime)}.` : ` Manual handoff: specflow prompt ${changeId} ${taskId}.`;
+  console.log(`Dispatched ${role} task ${taskId}. Handoff: .specflow/changes/${changeId}/handoffs/${taskId}.yaml.${worker}`);
+}
+
+export async function commandDispatchSubagent(changeId: string, subagentRole: SubagentRole, specId: string | undefined, taskDescription: string): Promise<void> {
+  const config = await readConfig();
+  const policy = config.subagents;
+  if (!policy || policy.default !== "orchestrator_only") fail("Subagent dispatch requires subagents.default: orchestrator_only.");
+  if (!(policy.allowed_roles ?? []).includes(subagentRole)) fail(`Subagent role ${subagentRole} is not allowed by config.`);
+  const change = await readChange(changeId);
+  await settleLeases(change, config);
+  const activeSubagents = change.leases.filter((lease) => lease.role === "subagent").length;
+  if (activeSubagents >= (policy.max_concurrency ?? 1)) fail(`Cannot dispatch subagent: max_concurrency (${policy.max_concurrency ?? 1}) reached.`);
+  if (specId) getSpec(change, specId);
+  const taskId = id("subagent");
+  const leaseId = id("lease");
+  const minutes = (policy.max_runtime_minutes ?? 10);
+  const task: Task = {
+    task_id: taskId, change_id: changeId, role: "subagent", ...(specId ? { target_spec: specId } : {}), subagent_role: subagentRole,
+    adapter: policy.adapter ?? "manual", lease_id: leaseId,
+    inputs: ["proposal.md", ...(specId ? [`specs/${specId}.md`] : []), "tasks.md"], allowed_paths: [],
+    expected_outputs: ["result"], test_commands: [], next_on_success: "report", subagents: "orchestrator_only",
+  };
+  const baseline = await scopeBaseline(process.cwd());
+  if (baseline) task.scope_baseline = baseline;
+  change.leases.push({ id: leaseId, task_id: taskId, role: "subagent", subagent_role: subagentRole, ...(specId ? { spec_id: specId } : {}), expires_at: new Date(Date.now() + minutes * 60_000).toISOString() });
+  record(change, "subagent_dispatched", `${subagentRole}:${taskId}${taskDescription ? `:${taskDescription}` : ""}`);
+  await writeYaml(join(changeDir(changeId), "handoffs", `${taskId}.yaml`), task);
+  await saveChange(change);
+  console.log(`Dispatched read-only ${subagentRole} task ${taskId}. Handoff: .specflow/changes/${changeId}/handoffs/${taskId}.yaml`);
+}
+
+export async function commandPrompt(changeId: string, taskId: string): Promise<void> {
+  const path = join(changeDir(changeId), "handoffs", `${taskId}.yaml`);
+  const task = await readYaml<Task>(path);
+  console.log(taskPrompt(task));
+}
+
+export async function commandMonitor(changeId: string, taskId: string, wait: boolean, timeout: string): Promise<void> {
+  const task = await readYaml<Task>(join(changeDir(changeId), "handoffs", `${taskId}.yaml`));
+  if (task.runtime?.provider === "hc") {
+    const runtime = task.runtime;
+    const seconds = String(Math.max(1, Math.round(Number(timeout) / 1000)));
+    const response = await hcCommand(wait ? ["wait", runtime.address, "--json", "--timeout", seconds] : ["get", runtime.address, "--json"], process.cwd());
+    const ended = response?.ended === true || response?.state === "finished";
+    const state = ended ? "exited" : String(response?.status ?? (wait ? response?.reason : undefined) ?? "unknown");
+    runtime.state = state;
+    runtime.approval_required = state === "blocked";
+    await writeYaml(join(changeDir(changeId), "handoffs", `${taskId}.yaml`), task);
+    const change = await readChange(changeId);
+    record(change, "hc_probe", `${runtime.name}:${runtime.address}:${state}`);
+    await saveChange(change);
+    return console.log(`hc worker ${runtime.name} (${runtime.address}): ${state}${state === "blocked" ? `. A person is needed; inspect it with hc read ${runtime.address} --lines 0 before approving.` : ""}`);
+  }
+  fail(`Task ${taskId} has no running worker (manual handoff).`);
+}
+
+export async function commandApproveAgent(changeId: string, taskId: string, key: string, confirmed: boolean): Promise<void> {
+  if (!confirmed) fail("Agent approval requires --confirm after inspecting the worker's prompt (hc read <address> --lines 0).");
+  const taskPath = join(changeDir(changeId), "handoffs", `${taskId}.yaml`);
+  const task = await readYaml<Task>(taskPath);
+  if (task.runtime?.provider === "hc") {
+    const runtime = task.runtime;
+    const current = await hcCommand(["get", runtime.address, "--json"], process.cwd());
+    if (current?.status !== "blocked") fail(`Worker ${runtime.address} is not currently blocked (${current?.status ?? current?.state ?? "unknown"}); refusing to send an approval key.`);
+    await hcCommand(["keys", runtime.address, key, "--json"], process.cwd());
+    runtime.approval_required = false;
+    runtime.state = "working";
+    await writeYaml(taskPath, task);
+    const change = await readChange(changeId);
+    record(change, "hc_permission_approved", `${runtime.name}:${runtime.address}:${key}`);
+    await saveChange(change);
+    return console.log(`Approved hc worker ${runtime.name} (${runtime.address}) with key ${key}.`);
+  }
+  fail(`Task ${taskId} has no running worker (manual handoff).`);
+}
+
+export async function commandImportResult(changeId: string, taskId: string, resultPath: string): Promise<void> {
+  const config = await readConfig();
+  const change = await readChange(changeId);
+  const task = await readYaml<Task>(join(changeDir(changeId), "handoffs", `${taskId}.yaml`));
+  const result = await readYaml<Result>(resolve(resultPath));
+  if (result.task_id !== taskId || result.lease_id !== task.lease_id) fail("Result task_id or lease_id does not match the handoff.");
+  validateResult(task, result);
+  const leasesBeforeExpiry = change.leases.length;
+  const matchingLease = change.leases.find((lease) => lease.id === task.lease_id);
+  await settleLeases(change, config, matchingLease?.id);
+  let leaseIndex = change.leases.findIndex((lease) => lease.id === task.lease_id);
+  if (leaseIndex < 0) {
+    if (change.leases.length !== leasesBeforeExpiry) await saveChange(change);
+    fail("Lease is no longer active.");
+  }
+  const conflictingLease = change.leases.find((lease) => lease.id !== task.lease_id && (task.target_spec ? lease.spec_id === task.target_spec : lease.role === task.role));
+  if (conflictingLease) fail(`Cannot import result while newer conflicting lease ${conflictingLease.id} is active.`);
+  await assertTaskScope(change, task, config);
+  if (Date.parse(matchingLease!.expires_at) <= Date.now()) record(change, "late_result_imported", `${task.lease_id}:${taskId}`);
+  const sequential = config.execution?.sequential_specs ?? true;
+  if (result.outcome === "blocked" || result.outcome === "needs_decision") {
+    const kind = result.outcome === "blocked" ? "blocked" : "decision_required";
+    const reason = result.summary ?? result.outcome;
+    if (task.role === "subagent") record(change, "subagent_blocked", `${task.subagent_role}:${taskId}: ${reason}`);
+    else if (task.target_spec) {
+      // The pause belongs to the spec: the implementer gives it back, a reviewer leaves it to be re-reviewed.
+      const spec = getSpec(change, task.target_spec);
+      holdSpec(change, spec, kind, task.role === "implementer" ? matchingLease!.previous_spec_state ?? "ready" : "reviewing", reason);
+    } else {
+      change.hold = { kind, reason };
+      record(change, kind === "blocked" ? "task_blocked" : "decision_required", reason);
+    }
+  }
+  else if (task.role === "implementer") {
+    const spec = getSpec(change, task.target_spec!);
+    moveSpec(spec, "reviewing");
+    record(change, "implementation_completed", spec.id);
+  } else if (task.role === "subagent") {
+    record(change, "subagent_completed", `${task.subagent_role}:${taskId}`);
+  } else if (task.role === "reviewer") {
+    const verdict = result.verdict;
+    if (!verdict) fail("Reviewer result must include verdict: pass, repair, or escalation.");
+    const spec = getSpec(change, task.target_spec!);
+    const reportPath = join(changeDir(changeId), "reviews", `${taskId}.md`);
+    if (!(await exists(reportPath))) fail(`Reviewer must create ${relative(process.cwd(), reportPath)} before importing a result.`);
+    const stated = reportVerdicts(await readFile(reportPath, "utf8"));
+    if (stated.length !== 1) fail(`The Verdict section of ${relative(process.cwd(), reportPath)} must state exactly one of pass, repair or escalation (found: ${stated.join(", ") || "none"}).`);
+    if (stated[0] !== verdict) fail(`QA report verdict ${stated[0]} does not match result verdict ${verdict}.`);
+    await assertDesignQa(changeDir(changeId), reportPath);
+    spec.qa_report = relative(changeDir(changeId), reportPath);
+    if (verdict === "pass") {
+      moveSpec(spec, "qa_passed");
+      record(change, "qa_passed", spec.id);
+      promoteReadySpecs(change, sequential);
+      completeIfAllPassed(change);
+    } else if (verdict === "repair") {
+      const repair = config.quality?.auto_repair;
+      const category = result.category ?? "unclassified";
+      const escalates = (repair?.escalate_for ?? []).includes(category);
+      const allowed = !escalates && repair?.enabled && (repair.only_for ?? []).includes(category);
+      if (!allowed || spec.qa_attempts >= (repair?.max_attempts ?? 0)) holdSpec(change, spec, "decision_required", "repairing", allowed ? "repeated_failure" : category);
+      else { spec.qa_attempts += 1; moveSpec(spec, "repairing"); record(change, "repair_dispatched", `${spec.id}:attempt-${spec.qa_attempts}`); }
+    } else holdSpec(change, spec, "decision_required", "reviewing", result.category ?? "review_escalation");
+  } else { setPhase(change, "awaiting_plan_approval"); record(change, "plan_submitted"); }
+  const canonicalResult = join(changeDir(changeId), "handoffs", `${taskId}.result.yaml`);
+  if (resolve(resultPath) !== resolve(canonicalResult)) await cp(resolve(resultPath), canonicalResult);
+  leaseIndex = change.leases.findIndex((lease) => lease.id === task.lease_id);
+  change.leases.splice(leaseIndex, 1);
+  const nextSpec = task.role === "reviewer" && config.execution?.auto_start_next_ready_spec && change.phase === "executing" && !change.hold
+    ? change.specs.find((item) => item.state === "ready")
+    : undefined;
+  await saveChange(change);
+  console.log(`Imported ${task.role} result for ${taskId}${task.target_spec ? `; ${task.target_spec} is ${getSpec(change, task.target_spec).state}` : ""}; change: ${describeChange(change)}.`);
+  // The import stands even if the follow-up dispatch fails, so the caller can still clean up the finished worker.
+  if (nextSpec) {
+    try { await commandDispatch(changeId, "implementer", nextSpec.id); }
+    catch (error) { console.error(`specflow: warning: auto-dispatch of ${nextSpec.id} failed: ${error instanceof Error ? error.message : String(error)}\nRun: specflow dispatch ${changeId} implementer --spec ${nextSpec.id}`); }
+  }
+}
+
+export async function commandReopenQa(changeId: string, specId: string, reason: string, confirmed: boolean): Promise<void> {
+  if (!confirmed) fail("Reopening QA requires --confirm.");
+  if (!reason.trim()) fail("Reopening QA requires a nonempty --reason.");
+  if (!specId) fail("Reopening QA requires --spec <spec-id>.");
+  const change = await readChange(changeId);
+  if (change.phase !== "awaiting_archive_approval") fail(`Cannot reopen QA in phase ${change.phase}.`);
+  const spec = getSpec(change, specId);
+  if (spec.state !== "qa_passed") fail(`Cannot reopen QA for spec ${specId} in state ${spec.state}.`);
+  if (change.leases.length) fail("Cannot reopen QA while leases are active.");
+  record(change, "qa_reopened", JSON.stringify({ spec: specId, reason: reason.trim(), previous_qa_report: spec.qa_report ?? null }));
+  spec.qa_report = null;
+  moveSpec(spec, "repairing");
+  setPhase(change, "executing");
+  await saveChange(change);
+  console.log(`Reopened QA for ${specId} in ${changeId}; ${specId} is repairing.`);
+}

@@ -1,0 +1,51 @@
+import { type Role, type SubagentRole } from "./state.js";
+import { type HcRuntime } from "./hc.js";
+import { type ScopeBaseline } from "./scope.js";
+import { fail } from "./util.js";
+
+export type Verdict = "pass" | "repair" | "escalation";
+
+export interface Task {
+  task_id: string;
+  change_id: string;
+  role: Role | "subagent";
+  target_spec?: string;
+  adapter: string;
+  lease_id: string;
+  inputs: string[];
+  allowed_paths: string[];
+  expected_outputs: string[];
+  test_commands: string[];
+  next_on_success: string;
+  subagents: "forbidden" | "orchestrator_only";
+  subagent_role?: SubagentRole;
+  runtime?: HcRuntime;
+  scope_baseline?: ScopeBaseline;
+}
+
+export interface Result {
+  task_id: string;
+  lease_id: string;
+  outcome: "completed" | "blocked" | "needs_decision";
+  summary?: string;
+  evidence?: { changed_files?: string[]; test_results?: string[] };
+  unresolved_issues?: string[];
+  requested_transition?: string;
+  verdict?: Verdict;
+  category?: string;
+}
+
+export function taskPrompt(task: Task): string {
+  const inputs = task.inputs.map((input) => `.specflow/changes/${task.change_id}/${input}`).join("、");
+  const readOnly = task.role === "subagent" ? "这是只读辅助任务，不得修改任何项目文件、创建 subagent 或推进状态。" : "";
+  return `你正在执行 SpecFlow 工作单。角色：${task.role}${task.subagent_role ? `（${task.subagent_role}）` : ""}。任务包：.specflow/changes/${task.change_id}/handoffs/${task.task_id}.yaml。输入：${inputs}。允许修改：${task.allowed_paths.join("、") || "无"}。${readOnly}禁止创建 subagent。完成后创建 .specflow/changes/${task.change_id}/handoffs/${task.task_id}.result.yaml，字段：task_id: ${task.task_id}、lease_id: ${task.lease_id}、outcome（completed | blocked | needs_decision）、summary、evidence.changed_files、evidence.test_results（implementer completed 时两者必填）、unresolved_issues${task.role === "reviewer" ? "、verdict（pass | repair | escalation）、category（repair/escalation 时必填，取 QA 报告模板中的分类）" : ""}；reviewer 还必须填写 .specflow/changes/${task.change_id}/reviews/${task.task_id}.md。遇到需求歧义、架构/安全风险或权限外工作时写 needs_decision 并停止。`;
+}
+
+export function validateResult(task: Task, result: Result): void {
+  if (!(["completed", "blocked", "needs_decision"] as const).includes(result.outcome)) fail("Result outcome must be completed, blocked, or needs_decision.");
+  if (task.role === "implementer" && result.outcome === "completed") {
+    if (!(result.evidence?.changed_files ?? []).length) fail("Implementer result must include evidence.changed_files.");
+    if (!(result.evidence?.test_results ?? []).length) fail("Implementer result must include evidence.test_results.");
+  }
+  if (task.role === "reviewer" && result.outcome === "completed" && !(["pass", "repair", "escalation"] as const).includes(result.verdict as Verdict)) fail("Reviewer result must include verdict: pass, repair, or escalation.");
+}
