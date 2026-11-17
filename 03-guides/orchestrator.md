@@ -3,6 +3,7 @@
 > 读者：运行在 hc 终端中的主控 Agent（编排器）。本文件随 `.spec-workflow/` 安装，**不在项目里修改**。
 > 项目特有规则在 `.specflow/ORCHESTRATOR.md`，两者冲突时以项目文件为准（它只能收紧，不能放宽本文件的禁止事项）。
 > 启动、上下文压缩后、不确定下一步时：先读本文件，再读 `.specflow/ORCHESTRATOR.md`，然后执行 `SF brief`。
+> 项目尚未启动（没有 `.specflow/` 或没有任何 change）时，先按 [Bootstrap](bootstrap.md) 完成一次性启动（Claude Code：`/sf-start <prd>`）。
 
 ## 1. 角色
 
@@ -115,7 +116,7 @@ D=.specflow/changes/$C
 
 时机：每天开工、每个 spec 通过 QA 并提交后（没有在途工作，状态全部落盘）、上下文已经较大时。
 
-1. 在主控终端执行 `/clear`，然后执行恢复命令 `/sf-resume [change-id]`（模板见 `02-project-template/orchestrator-resume.command.md`）。没有该命令时，手动执行：读本文件与 `.specflow/ORCHESTRATOR.md` → `$SF brief $C` → 按 §3 继续。
+1. 在主控终端执行 `/clear`，然后执行恢复命令 `/sf-resume [change-id]`（`npm run vendor` 安装时放入 `.claude/commands/`，模板见 `02-project-template/orchestrator-resume.command.md`）。没有该命令时，手动执行：读本文件与 `.specflow/ORCHESTRATOR.md` → `$SF brief $C` → 按 §3 继续。
 2. 不要 resume 旧会话：缓存过期后，resume 要把整段历史重新处理一遍，成本远高于读这几份文件（约 1 万 token）。
 3. 终端没变，所以 worker 的汇报地址和 hc 通知都照常有效，不需要通知 worker。`/clear` 之后到达的消息会成为新会话的第一条输入；按本手册，任何唤醒都先 `brief`，因此能正确接续。
 4. 不要在主控终端里退出 Agent 回到 shell 再重新启动：两者之间若有 hc 通知或 worker 报告到达，这段文字会被输入到 shell 提示符。用 `/clear` 就没有这个空档。

@@ -1180,7 +1180,11 @@ async function vendor(project: string, ...flags: string[]): Promise<string> {
 test("vendors a self-contained runtime that initializes a project and refuses to overwrite local edits", async () => {
   const project = await mkdtemp(join(tmpdir(), "specflow-vendor-"));
   try {
-    assert.match(await vendor(project), /Installed .*\.spec-workflow/);
+    const installed = await vendor(project);
+    assert.match(installed, /Installed .*\.spec-workflow/);
+    assert.match(installed, /Installed \.claude\/commands\/sf-start\.md[\s\S]*Installed \.claude\/commands\/sf-resume\.md[\s\S]*\/sf-start <prd-path>/);
+    assert.match(await readFile(join(project, ".claude", "commands", "sf-start.md"), "utf8"), /@\.spec-workflow\/docs\/03-guides\/bootstrap\.md/);
+    await writeFile(join(project, ".claude", "commands", "sf-resume.md"), "project edit\n");
     const sf = join(project, ".spec-workflow", "bin", "specflow");
     const sfRun = async (...args: string[]) => (await execFile(sf, args, { cwd: project })).stdout;
     assert.match(await sfRun("version"), /^kit: specflow-protocol-kit\ncommit: \w+/);
@@ -1200,7 +1204,11 @@ test("vendors a self-contained runtime that initializes a project and refuses to
     assert.equal(await readFile(tampered, "utf8"), "local edit\n");
     assert.match(await vendor(project, "--force"), /Upgraded/);
     assert.notEqual(await readFile(tampered, "utf8"), "local edit\n");
-    assert.match(await vendor(project), /Upgraded/);
+    const upgraded = await vendor(project);
+    assert.match(upgraded, /Upgraded/);
+    assert.match(upgraded, /Kept \.claude\/commands\/sf-resume\.md/);
+    assert.doesNotMatch(upgraded, /sf-start\.md|\/sf-start/);
+    assert.equal(await readFile(join(project, ".claude", "commands", "sf-resume.md"), "utf8"), "project edit\n");
     assert.deepEqual((await readdir(project)).filter((name) => name.startsWith(".spec-workflow")), [".spec-workflow"]);
   } finally {
     await rm(project, { recursive: true, force: true });

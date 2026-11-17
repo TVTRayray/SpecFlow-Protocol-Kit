@@ -83,7 +83,7 @@ cd /path/to/your-project
 
 - 项目特有行为只写进 `.specflow/config.yaml`（如 `hc.prompt_append`、`hc.spec_args`、`execution.implementer_paths`）与 `.specflow/ORCHESTRATOR.md`；不改 `.spec-workflow/`。
 - runtime 需要改动时改基准并提交，再重新 `npm run vendor`。升级会校验 `MANIFEST.sha256`，发现项目里的副本被改过就拒绝覆盖（`--force` 才丢弃）；基准有未提交改动时也拒绝安装（`--allow-dirty` 例外），保证 `VERSION` 能对应到具体 commit。
-- 主控 Agent 的通用手册是 `.spec-workflow/docs/03-guides/orchestrator.md`，项目规则写在 `.specflow/ORCHESTRATOR.md`。主控换会话用 `/clear` 加恢复命令（Claude Code 模板：`02-project-template/orchestrator-resume.command.md`，复制为 `.claude/commands/sf-resume.md`），不换终端，详见手册 §8。
+- 主控 Agent 的通用手册是 `.spec-workflow/docs/03-guides/orchestrator.md`，项目规则写在 `.specflow/ORCHESTRATOR.md`。新项目由主控运行 `/sf-start <prd>` 完成一次性启动（流程见 `03-guides/bootstrap.md`）；主控换会话用 `/clear` 加 `/sf-resume`，不换终端，详见手册 §8。两个命令由 `npm run vendor` 装进项目的 `.claude/commands/`（已存在则不覆盖）；其他工具用对应文档的正文作为提示词。
 
 当前命令覆盖 `init`、`new`、`add-spec`、`submit-plan`、`approve`、`resolve`、`status`、`brief`、`next`、`validate`、`dispatch`、`dispatch-subagent`、`monitor`、`approve-agent`、`prompt`、`import-result`、`reopen-qa` 与 `archive`。adapter 只有两种：`manual` 生成可交给任意 Agent 的任务包和可复制提示词；`hc` 通过 herdr-core 在后台终端启动 Agent（默认 `claude`，`hc.command` 可换成其他 CLI）并记录其地址。hc 启动失败时 dispatch 报错且不派发，`--allow-fallback` 才降级为手动交接。
 

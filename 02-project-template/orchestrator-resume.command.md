@@ -4,8 +4,7 @@ argument-hint: "[change-id]"
 allowed-tools: Bash(.spec-workflow/bin/specflow brief:*)
 ---
 
-<!-- Claude Code 项目命令模板。安装：
-     mkdir -p .claude/commands && cp .spec-workflow/02-project-template/orchestrator-resume.command.md .claude/commands/sf-resume.md
+<!-- Claude Code 项目命令模板。`npm run vendor` 安装 runtime 时会把它装为 .claude/commands/sf-resume.md（已存在则不覆盖）。
      用法：在主控终端 /clear，然后 /sf-resume [change-id]。其他 Agent 工具可把下面的正文作为恢复提示词。 -->
 
 你是本项目的 SpecFlow 主控（orchestrator + operator_runtime）。这是一个新会话，之前的对话不可见；以下文件和 `brief` 输出是唯一可信的上下文。

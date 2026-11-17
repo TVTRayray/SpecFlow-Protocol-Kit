@@ -11,6 +11,8 @@ npm run vendor -- /path/to/your-project
 
 下文的 `node /path/to/specflow-protocol-kit/dist/cli.js` 在业务项目中均可写作 `.spec-workflow/bin/specflow`。
 
+**用主控 Agent 启动（推荐）**：安装后在主控终端运行 `/sf-start docs/prd.md`（`vendor` 已把 `sf-start` / `sf-resume` 装进 `.claude/commands/`）。主控会按 [Bootstrap](bootstrap.md) 完成第 1–2 节的工作：初始化、从仓库起草配置、拆分 change，经你确认后创建第一个 change 并派发 planner。下文是同样流程的手动版本，便于理解每一步。
+
 ## 1. 初始化项目
 
 在业务仓库根目录创建 `.specflow/`，复制以下模板：

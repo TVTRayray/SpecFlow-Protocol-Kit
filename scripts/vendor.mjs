@@ -132,5 +132,24 @@ try {
 }
 
 console.log(`${installedBefore ? "Upgraded" : "Installed"} ${target} (kit ${commit}${dirty ? ", dirty" : ""}).`);
-if (!(await exists(join(project, ".specflow")))) console.log(`Next: cd ${project} && .spec-workflow/bin/specflow init`);
-console.log("Commit .spec-workflow/ with the project so every checkout and worktree runs the same runtime.");
+
+// Claude Code entry points for the orchestrator. They live in the project's own .claude/commands/, outside the
+// vendored copy, so a project may edit them: install missing ones, and only report ones that differ.
+const COMMANDS = { "sf-start.md": "orchestrator-start.command.md", "sf-resume.md": "orchestrator-resume.command.md" };
+const commandsDir = join(project, ".claude", "commands");
+for (const [name, source] of Object.entries(COMMANDS)) {
+  const template = await readFile(join(target, "02-project-template", source), "utf8");
+  const installed = join(commandsDir, name);
+  if (!(await exists(installed))) {
+    await mkdir(commandsDir, { recursive: true });
+    await writeFile(installed, template);
+    console.log(`Installed .claude/commands/${name}`);
+  } else if ((await readFile(installed, "utf8")) !== template) {
+    console.log(`Kept .claude/commands/${name} (differs from .spec-workflow/02-project-template/${source}; merge by hand if needed)`);
+  }
+}
+
+if (!(await exists(join(project, ".specflow")))) {
+  console.log("Next: in the orchestrator agent, run /sf-start <prd-path> (Claude Code), or have it follow .spec-workflow/docs/03-guides/bootstrap.md.");
+}
+console.log("Commit .spec-workflow/ and .claude/commands/ with the project so every checkout and worktree runs the same runtime.");
