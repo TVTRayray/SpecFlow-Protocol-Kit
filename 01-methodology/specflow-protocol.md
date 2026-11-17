@@ -8,6 +8,7 @@
 
 | 工件 | 责任 | 可写角色 |
 | --- | --- | --- |
+| PRD（`new --prd` 登记，项目内路径） | 需求来源；推荐按 `prd.template.md` 写最低信息，runtime 只校验文件存在 | 人 |
 | `.specflow/system-specs/` | 当前已实现行为 | archive runtime |
 | `changes/<id>/proposal.md` | 为什么做、范围与非目标 | planner |
 | `changes/<id>/specs/` | 本次变更的 Delta Spec，每个 spec 一份；归档时合并进该 spec 的 System Spec domain（默认等于 spec id，可声明为共享 domain） | planner；经控制的 implementer 更新 |
@@ -39,7 +40,8 @@ proposal → delta specs → design / tasks → implementation → QA → archiv
 1. **Design Impact 申报**：每个 change 的 `proposal.md` 必须声明 Design Impact：
    `none`（无视觉影响，声明即可）、`visual`（界面调整）、`design_system`（修改宪章/tokens）。
 2. **证据前置**：Design Impact ≠ `none` 时，实施前必须存在 `ux-design.md`（或 design.md 的 UX 节）
-   与视觉证据（参考 mockup/截图路径）；缺失时不得派发实现任务。
+   与视觉证据（参考 mockup/截图路径）；缺失时不得派发实现任务。证据路径必须指向已存在的文件（项目根相对路径）或 http(s) 链接，
+   多个用逗号或顿号分隔。PRD 附带的界面草图只是输入意图，可选；证据是 planner 产出、QA 据以验收的设计。
 3. **宪章即需求**：`docs/design/design-charter.md` 是项目的设计 PRD。
    `design_system` 档的变更必须附带宪章变更说明，升级给人审批。
 4. **设计需求进 Delta Spec**：视觉/体验约束写成 MUST 需求（如"按钮对比度 ≥ 4.5:1"），
@@ -50,7 +52,7 @@ proposal → delta specs → design / tasks → implementation → QA → archiv
 
 ## 任务包与交接
 
-每次角色执行由 `handoffs/<task-id>.yaml` 描述，至少含：角色、目标 spec、输入文件、允许路径、预期产物、测试命令、租约 ID、下一步。`context` 列出 change 之外的只读参考（项目根相对路径）：implementer、reviewer 与针对 spec 的 subagent 获得该 spec 所属 domain 的现有 System Spec（存在时），planner 获得整个 `system-specs/` 目录，用于核对 MODIFIED / REMOVED 指向的现有 requirement。adapter 只转换任务包，不改变其语义。
+每次角色执行由 `handoffs/<task-id>.yaml` 描述，至少含：角色、目标 spec、输入文件、允许路径、预期产物、测试命令、租约 ID、下一步。`context` 列出 change 之外的只读参考（项目根相对路径）：implementer、reviewer 与针对 spec 的 subagent 获得该 spec 所属 domain 的现有 System Spec（存在时），planner（以及不针对 spec 的 subagent）获得 `new --prd` 登记的 PRD 与整个 `system-specs/` 目录，用于核对需求来源和 MODIFIED / REMOVED 指向的现有 requirement。adapter 只转换任务包，不改变其语义。
 
 执行者完成后写 `handoffs/<task-id>.result.yaml`：
 

@@ -18,7 +18,7 @@
 
 - 档位：`none`（无视觉影响，声明即可）| `visual`（界面调整，需视觉证据）| `design_system`（动宪章/tokens，需宪章变更审批）
 - 影响面（窗口/组件/状态）：
-- 证据路径（mockup/截图，`visual` 与 `design_system` 必填）：
+- 证据路径（mockup/截图，`visual` 与 `design_system` 必填；项目根相对路径或链接，文件必须存在）：
 
 ## Success Criteria
 

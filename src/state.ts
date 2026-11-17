@@ -51,6 +51,8 @@ export interface Change {
   leases: Lease[];
   history: Array<{ at: string; event: string; detail?: string }>;
   labels?: string[];
+  // Source requirement documents (project-root-relative), handed to planners read-only.
+  prds?: string[];
 }
 
 export const PHASE_TRANSITIONS: Record<Phase, Phase[]> = {

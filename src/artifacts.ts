@@ -53,6 +53,9 @@ export async function assertDesignReady(dir: string): Promise<void> {
   const proposal = await readFile(join(dir, "proposal.md"), "utf8");
   const evidence = proposal.match(/^\s*-\s*证据路径：\s*(.+)$/m)?.[1]?.trim();
   if (!evidence || /mockup\/截图/.test(evidence) || /^[-—]?$/.test(evidence)) fail(`Design Impact ${impact} requires a visual evidence path in proposal.md.`);
+  // Each entry is a URL or a project-root-relative path that must exist: a path that names nothing is no evidence.
+  const entries = evidence.split(/[,，、;；\s]+/).map((entry) => entry.replace(/^`|`$/g, "")).filter((entry) => entry && !/^https?:\/\//.test(entry));
+  for (const entry of entries) if (!(await exists(entry))) fail(`Design Impact ${impact} evidence ${entry} does not exist (paths are relative to the project root).`);
   if (impact === "design_system" && !(await completedArtifact(dir, "design.md"))) fail("Design Impact design_system requires a completed design.md.");
 }
 

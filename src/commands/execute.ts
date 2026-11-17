@@ -1,6 +1,6 @@
 import { cp, readFile, readdir, rm } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
-import { type Role, type SpecItem, type SubagentRole, completeIfAllPassed, describeChange, getSpec, holdSpec, moveSpec, promoteReadySpecs, record, setPhase, specDomain } from "../state.js";
+import { type Change, type Role, type SpecItem, type SubagentRole, completeIfAllPassed, describeChange, getSpec, holdSpec, moveSpec, promoteReadySpecs, record, setPhase, specDomain } from "../state.js";
 import { assertDesignQa, assertDesignReady, completedArtifact, reportVerdicts } from "../artifacts.js";
 import { ADAPTERS, implementerPaths, readConfig, resolveRoute } from "../config.js";
 import { describeRuntime, hcCommand, launchHcWorker } from "../hc.js";
@@ -12,9 +12,11 @@ import { exists, fail, id, readYaml, templatesDir, writeYaml } from "../util.js"
 
 // Read-only references outside the change: the System Spec a spec's delta will merge into (so MODIFIED and
 // REMOVED requirements can be checked against what exists), or every System Spec for a planner.
-async function taskContext(spec?: SpecItem): Promise<string[]> {
+// Read-only references outside the change: the PRDs and all System Specs for change-wide work (planning,
+// spec-less subagents), and the System Spec of its own domain for work on one spec.
+async function taskContext(change: Change, spec?: SpecItem): Promise<string[]> {
   const dir = join(flowDir(), "system-specs");
-  if (!spec) return (await exists(dir)) && (await readdir(dir)).some((entry) => entry.endsWith(".md")) ? [".specflow/system-specs/"] : [];
+  if (!spec) return [...(change.prds ?? []), ...((await exists(dir)) && (await readdir(dir)).some((entry) => entry.endsWith(".md")) ? [".specflow/system-specs/"] : [])];
   const current = `.specflow/system-specs/${specDomain(spec)}.md`;
   return (await exists(join(process.cwd(), current))) ? [current] : [];
 }
@@ -53,7 +55,7 @@ export async function commandDispatch(changeId: string, role: Role, specId?: str
   const task: Task = {
     task_id: taskId, change_id: changeId, role, ...(spec ? { target_spec: spec.id } : {}), adapter: adapterName, lease_id: leaseId,
     inputs: role === "planner" ? ["proposal.md"] : ["proposal.md", "tasks.md", `specs/${spec?.id}.md`, ...designInputs],
-    ...await taskContext(spec).then((context) => context.length ? { context } : {}),
+    ...await taskContext(change, spec).then((context) => context.length ? { context } : {}),
     allowed_paths: role === "implementer" ? [...(spec?.paths?.length ? spec.paths : implementerPaths(config)), changeGlob] : [changeGlob],
     expected_outputs: role === "reviewer" ? ["qa_report", "result"] : ["result"], test_commands: config.quality?.test_commands ?? [], next_on_success: role === "implementer" ? "reviewing" : "ready", subagents: "forbidden",
     ...(baseline ? { scope_baseline: baseline } : {}),
@@ -111,7 +113,7 @@ export async function commandDispatchSubagent(changeId: string, subagentRole: Su
     task_id: taskId, change_id: changeId, role: "subagent", ...(specId ? { target_spec: specId } : {}), subagent_role: subagentRole,
     adapter: policy.adapter ?? "manual", lease_id: leaseId,
     inputs: ["proposal.md", ...(specId ? [`specs/${specId}.md`] : []), "tasks.md"], allowed_paths: [],
-    ...await taskContext(specId ? getSpec(change, specId) : undefined).then((context) => context.length ? { context } : {}),
+    ...await taskContext(change, specId ? getSpec(change, specId) : undefined).then((context) => context.length ? { context } : {}),
     expected_outputs: ["result"], test_commands: [], next_on_success: "report", subagents: "orchestrator_only",
   };
   const baseline = await scopeBaseline(process.cwd());

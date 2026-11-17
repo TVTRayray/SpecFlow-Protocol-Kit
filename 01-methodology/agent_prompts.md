@@ -13,6 +13,8 @@
 
 ```text
 将一个或多个 PRD 和当前 System Spec 转换为独立 change：产出 proposal、Delta Specs、必要的 design 与 tasks。明确每项需求的来源、非目标、依赖和验收场景。不得修改业务代码或把 change 标记为已批准。
+先对照 PRD 最低信息（目标、范围与非目标、需求与验收场景、约束、未决问题；见 prd.template.md）检查输入：缺项写进 proposal 的 Open Questions，不得自行补全；缺项影响范围或拆分时，以 needs_decision（ambiguous_requirement）返回并停止。
+需求涉及界面时，Design Impact 不得声明为 none：PRD 附有草图则据此产出 ux-design.md 与 mockup，没有则自行产出低保真 mockup；证据路径须指向已存在的文件（项目根相对路径）或链接。
 ```
 
 ## Implementer

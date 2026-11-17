@@ -1,5 +1,5 @@
 import { cp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { type Change, type SpecItem, type SpecState, describeChange, getSpec, heldSpecs, moveSpec, now, promoteReadySpecs, record, setPhase } from "../state.js";
 import { assertDesignReady } from "../artifacts.js";
 import { implementerPaths, readConfig } from "../config.js";
@@ -34,6 +34,14 @@ export async function commandNew(changeId: string, prds: string[], labels: strin
   }
   const dir = changeDir(changeId);
   if (await exists(dir)) fail(`Change ${changeId} already exists.`);
+  // PRDs are stored project-root-relative, so every checkout and worker resolves them the same way.
+  const sources: string[] = [];
+  for (const prd of prds) {
+    const path = relative(process.cwd(), resolve(prd));
+    if (!path || path.startsWith("..") || isAbsolute(path)) fail(`PRD ${prd} must be inside the project.`);
+    if (!(await exists(path))) fail(`PRD ${prd} does not exist.`);
+    sources.push(path);
+  }
   await mkdir(join(dir, "specs"), { recursive: true });
   await mkdir(join(dir, "reviews"), { recursive: true });
   await mkdir(join(dir, "handoffs"), { recursive: true });
@@ -45,9 +53,9 @@ export async function commandNew(changeId: string, prds: string[], labels: strin
     ["test-report.template.md", "test_report.md"],
   ]) await writeFile(join(dir, target), (await readFile(join(templatesDir, source), "utf8")).replaceAll("<change-id>", changeId));
   const proposal = join(dir, "proposal.md");
-  if (prds.length) await writeFile(proposal, `${await readFile(proposal, "utf8")}\n## Input PRDs\n\n${prds.map((prd) => `- ${prd}`).join("\n")}\n`);
-  const change: Change = { change_id: changeId, phase: "planning", created_at: now(), updated_at: now(), specs: [], leases: [], history: [], ...(labels.length ? { labels } : {}) };
-  record(change, "change_created", prds.length ? `PRDs: ${prds.join(", ")}` : "No PRD supplied");
+  if (sources.length) await writeFile(proposal, `${await readFile(proposal, "utf8")}\n## Input PRDs\n\n${sources.map((prd) => `- ${prd}`).join("\n")}\n`);
+  const change: Change = { change_id: changeId, phase: "planning", created_at: now(), updated_at: now(), specs: [], leases: [], history: [], ...(labels.length ? { labels } : {}), ...(sources.length ? { prds: sources } : {}) };
+  record(change, "change_created", sources.length ? `PRDs: ${sources.join(", ")}` : "No PRD supplied");
   await saveChange(change);
   console.log(`Created change ${changeId} at ${relative(process.cwd(), dir)}`);
 }

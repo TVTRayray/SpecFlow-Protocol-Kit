@@ -19,7 +19,11 @@ test("initializes and advances a planned change to a ready spec", async () => {
   const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
   try {
     await run(process.cwd(), "init", project);
-    await run(project, "new", "add-theme", "--prd", "docs/prd.md");
+    await assert.rejects(() => run(project, "new", "add-theme", "--prd", "docs/prd.md"), /PRD docs\/prd\.md does not exist/);
+    await assert.rejects(() => run(project, "new", "add-theme", "--prd", "../outside.md"), /must be inside the project/);
+    await writeFile(join(project, "docs", "prd.md"), "# PRD\n");
+    await run(project, "new", "add-theme", "--prd", "./docs/prd.md");
+    assert.match(await readFile(join(project, ".specflow", "changes", "add-theme", "proposal.md"), "utf8"), /## Input PRDs\n\n- docs\/prd\.md\n/);
     await assert.rejects(() => run(project, "new", "another-change"), /max_active_changes/);
     await run(project, "add-spec", "add-theme", "theme-toggle", "Theme toggle");
     await writeFile(join(project, ".specflow", "changes", "add-theme", "specs", "theme-toggle.md"), "# Delta Spec: theme-toggle\n\n## ADDED Requirements\n\n### Requirement: Theme Selection\n\nThe system MUST allow theme selection.\n");
@@ -200,7 +204,9 @@ test("gates visual changes on completed UX evidence", async () => {
     await writeFile(join(changeDir, "proposal.md"), "# Proposal\n\n## Design Impact\n\n- 档位：visual\n- 证据路径：mockup/截图\n");
     await assert.rejects(() => run(project, "submit-plan", "visual-change"), /completed ux-design/);
     await writeFile(join(changeDir, "ux-design.md"), "# UX Design\n\n## Flow\n\nThe user can switch screens.\n");
-    await writeFile(join(changeDir, "proposal.md"), "# Proposal\n\n## Design Impact\n\n- 档位：visual\n- 证据路径：docs/mockup.png\n");
+    await writeFile(join(changeDir, "proposal.md"), "# Proposal\n\n## Design Impact\n\n- 档位：visual\n- 证据路径：`docs/mockup.png`、https://example.com/figma\n");
+    await assert.rejects(() => run(project, "submit-plan", "visual-change"), /evidence docs\/mockup\.png does not exist/);
+    await writeFile(join(project, "docs", "mockup.png"), "png");
     await run(project, "submit-plan", "visual-change");
   } finally {
     await rm(project, { recursive: true, force: true });
@@ -1131,10 +1137,11 @@ test("tasks reference the current System Spec of their domain read-only, and pla
     await run(process.cwd(), "init", project);
     const configPath = join(project, ".specflow", "config.yaml");
     await writeFile(configPath, (await readFile(configPath, "utf8")).replace("sequential_specs: true", "sequential_specs: false"));
-    await run(project, "new", "ctx");
+    await writeFile(join(project, "docs", "prd.md"), "# PRD\n");
+    await run(project, "new", "ctx", "--prd", "docs/prd.md");
     const dir = join(project, ".specflow", "changes", "ctx");
     await run(project, "dispatch", "ctx", "planner");
-    assert.equal((await taskOf(project, "ctx", "planner-") as { context?: string[] }).context, undefined);
+    assert.deepEqual((await taskOf(project, "ctx", "planner-") as { context?: string[] }).context, ["docs/prd.md"]);
 
     await writeFile(join(project, ".specflow", "system-specs", "transport.md"), "# System Spec: transport\n\n## Requirements\n\n### Requirement: Retry\n\nThe system MUST retry.\n");
     const state = parse(await readFile(join(dir, "state.yaml"), "utf8")) as any;
@@ -1142,8 +1149,8 @@ test("tasks reference the current System Spec of their domain read-only, and pla
     await writeFile(join(dir, "state.yaml"), stringify(state));
     await run(project, "dispatch", "ctx", "planner");
     const planner = await taskOf(project, "ctx", "planner-") as { task_id: string; context?: string[] };
-    assert.deepEqual(planner.context, [".specflow/system-specs/"]);
-    assert.match(await run(project, "prompt", "ctx", planner.task_id), /参考（只读，项目根相对路径）：\.specflow\/system-specs\/。/);
+    assert.deepEqual(planner.context, ["docs/prd.md", ".specflow/system-specs/"]);
+    assert.match(await run(project, "prompt", "ctx", planner.task_id), /参考（只读，项目根相对路径）：docs\/prd\.md、\.specflow\/system-specs\/。/);
     const cleared = parse(await readFile(join(dir, "state.yaml"), "utf8")) as any;
     cleared.leases = [];
     await writeFile(join(dir, "state.yaml"), stringify(cleared));

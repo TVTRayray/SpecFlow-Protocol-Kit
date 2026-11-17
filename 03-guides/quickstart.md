@@ -37,6 +37,8 @@ npm run vendor -- /path/to/your-project
 node /path/to/specflow-protocol-kit/dist/cli.js new add-team-permissions --prd docs/prd.md --prd docs/admin-prd.md --label security
 ```
 
+PRD 必须是项目内已存在的文件，runtime 记录其项目根相对路径，并作为只读参考交给 planner。格式不强制，推荐按 [`prd.template.md`](../02-project-template/prd.template.md) 写齐目标、范围与非目标、需求与验收、约束、未决问题五项；涉及界面时可附低保真草图（可选）。
+
 Planner 创建或完善 proposal、Delta Specs、tasks，以及必要时的 design。然后由 runtime/operator 登记 Planner 拆出的 spec 并提交计划：
 
 ```bash
