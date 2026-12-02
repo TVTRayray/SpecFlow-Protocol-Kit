@@ -3,11 +3,12 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type Role, type SubagentRole } from "./state.js";
-import { commandArchive } from "./commands/archive.js";
+import { commandArchive, commandRebaseSpecs } from "./commands/archive.js";
 import { commandApproveAgent, commandDispatch, commandDispatchSubagent, commandImportResult, commandMonitor, commandPrompt, commandReopenQa } from "./commands/execute.js";
 import { commandAddPath, commandAddSpec, commandApprove, commandInit, commandNew, commandResolve, commandSetDomain, commandSubmitPlan } from "./commands/plan.js";
+import { commandReconcile } from "./commands/reconcile.js";
 import { commandBrief, commandNext, commandStatus, commandValidate } from "./commands/report.js";
-import { withChangeLock } from "./store.js";
+import { withChangeLock, withProjectLock } from "./store.js";
 import { exists, fail, runtimeRoot } from "./util.js";
 
 function usage(): string {
@@ -18,6 +19,7 @@ Usage:
   specflow init [path]
   specflow new <change-id> [--prd <path> ...] [--label <label> ...]
   specflow add-spec <change-id> <spec-id> <title> [--depends-on <spec-id> ...] [--path <glob> ...] [--domain <system-spec-domain>]
+  specflow rebase-specs <change-id> --reason <text> --confirm
   specflow set-domain <change-id> <spec-id> <system-spec-domain>
   specflow add-path <change-id> <spec-id> --path <glob> [--path <glob> ...] --reason <text> --confirm
   specflow submit-plan <change-id>
@@ -34,11 +36,12 @@ Usage:
   specflow approve-agent <change-id> <task-id> [--key <key>] --confirm
   specflow prompt <change-id> <task-id>
   specflow import-result <change-id> <task-id> <result.yaml>
+  specflow reconcile [change-id]
   specflow archive <change-id>`;
 }
 
 // Commands that read-modify-write a change hold its lock; read-only commands (status, brief, next, prompt) do not.
-const MUTATING = new Set(["add-spec", "set-domain", "add-path", "submit-plan", "approve", "resolve", "reopen-qa", "dispatch", "dispatch-subagent", "monitor", "approve-agent", "import-result", "archive"]);
+const MUTATING = new Set(["add-spec", "set-domain", "rebase-specs", "add-path", "submit-plan", "approve", "resolve", "reopen-qa", "dispatch", "dispatch-subagent", "approve-agent", "import-result", "archive"]);
 
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
@@ -59,7 +62,7 @@ async function route(command: string | undefined, args: string[]): Promise<void>
     if (!changeId) fail("new requires <change-id>.");
     const prds = rest.flatMap((value, index) => value === "--prd" ? [rest[index + 1]] : []).filter(Boolean);
     const labels = rest.flatMap((value, index) => value === "--label" ? [rest[index + 1]] : []).filter((value): value is string => Boolean(value));
-    return commandNew(changeId, prds, labels);
+    return withProjectLock(() => commandNew(changeId, prds, labels));
   }
   if (command === "add-spec") {
     const [changeId, specId, title, ...rest] = args;
@@ -90,6 +93,10 @@ async function route(command: string | undefined, args: string[]): Promise<void>
     if (!Number.isInteger(count) || count < 0) fail("--events must be a non-negative integer.");
     const changeId = args.find((value, index) => !value.startsWith("--") && (eventsAt < 0 || index !== eventsAt + 1));
     return commandBrief(changeId, count);
+  }
+  if (command === "rebase-specs") {
+    const reasonAt = args.indexOf("--reason");
+    return commandRebaseSpecs(args[0] ?? fail("rebase-specs requires <change-id>."), reasonAt >= 0 ? args[reasonAt + 1] ?? "" : "", args.includes("--confirm"));
   }
   if (command === "validate") return commandValidate(args[0]);
   if (command === "approve") return commandApprove(args[0] ?? fail("approve requires <change-id>."));
@@ -132,6 +139,7 @@ async function route(command: string | undefined, args: string[]): Promise<void>
     return commandReopenQa(changeId ?? fail("reopen-qa requires <change-id>."), spec?.startsWith("--") ? "" : spec ?? "", reason?.startsWith("--") ? "" : reason ?? "", rest.includes("--confirm"));
   }
   if (command === "import-result") return commandImportResult(args[0] ?? fail("import-result requires <change-id>."), args[1] ?? fail("import-result requires <task-id>."), args[2] ?? fail("import-result requires <result.yaml>."));
+  if (command === "reconcile") return commandReconcile(args[0]);
   if (command === "archive") return commandArchive(args[0] ?? fail("archive requires <change-id>."));
   fail(`Unknown command: ${command}\n\n${usage()}`);
 }

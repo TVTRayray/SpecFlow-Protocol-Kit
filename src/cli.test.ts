@@ -819,7 +819,7 @@ else console.log("{}");`);
     const task = parse(await readFile(join(handoffDir, taskFile), "utf8")) as { task_id: string; runtime: { provider: string; address: string; report_to: string } };
     assert.deepEqual([task.runtime.provider, task.runtime.address, task.runtime.report_to], ["hc", "t9", "t5x"]);
     assert.ok(launch?.includes(`specflow.task=${task.task_id}`));
-    assert.match(await run(project, "brief", "hc-flow"), /worker: impl-hard-\w{5} \(t9, working\)/);
+    assert.match(await runEnv(project, env, "brief", "hc-flow"), /worker: impl-hard-\w{5} \(t9, working\)/);
 
     await assert.rejects(() => runEnv(project, env, "approve-agent", "hc-flow", task.task_id), /--confirm/);
     assert.match(await runEnv(project, env, "monitor", "hc-flow", task.task_id), /t9\): blocked/);
@@ -961,7 +961,7 @@ test("a lease whose hc worker is still running is renewed instead of expiring", 
     const dead = join(project, "worker-dead");
     const hc = await fakeHc(project, `
 if (args[0] === "run") console.log(JSON.stringify({ address: "t9", state: "live" }));
-else if (args[0] === "get" && require("fs").existsSync(${JSON.stringify(dead)})) { process.stderr.write("no such terminal\\n"); process.exit(1); }
+else if (args[0] === "get" && require("fs").existsSync(${JSON.stringify(dead)})) { process.stderr.write(JSON.stringify({ error: { kind: "not_found" } })); process.exit(3); }
 else if (args[0] === "get") console.log(JSON.stringify({ address: "t9", state: "live", status: "working" }));
 else console.log("{}");`);
     await runEnv(project, hc.env, "dispatch", "hc-live", "implementer", "--spec", "hard");

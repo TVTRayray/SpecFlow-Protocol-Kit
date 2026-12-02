@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile, readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { exists, fail, templatesDir } from "./util.js";
 
@@ -94,6 +95,22 @@ export function parseSystemRequirements(markdown: string): Map<string, Requireme
     if (name) requirements.set(name, { name, body: match[2]?.trim() ?? "" });
   }
   return requirements;
+}
+
+export function contentHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
+// Hash of every requirement per System Spec domain: what a change's deltas were written against (spec-base.yaml).
+export type SpecHashes = Record<string, Record<string, string>>;
+
+export async function systemSpecHashes(dir: string): Promise<SpecHashes> {
+  const hashes: SpecHashes = {};
+  for (const file of (await exists(dir)) ? (await readdir(dir)).filter((entry) => entry.endsWith(".md")).sort() : []) {
+    const requirements = parseSystemRequirements(await readFile(join(dir, file), "utf8"));
+    hashes[file.slice(0, -3)] = Object.fromEntries([...requirements.values()].map(({ name, body }) => [name, contentHash(body)]));
+  }
+  return hashes;
 }
 
 export function renderSystemSpec(domain: string, requirements: Map<string, Requirement>): string {

@@ -22,7 +22,7 @@ execution:
   max_active_changes: 1
   max_parallel_workers: 2
   auto_start_next_ready_spec: true
-  lease_minutes: 45 # hc workers: renewed while the worker is alive; manual handoffs: a hard deadline
+  lease_minutes: 45 # awake minutes. hc workers: renewed while the worker is alive; manual handoffs: a hard deadline
   runtime_mode: managed # managed | operator (human runs the runtime checklist)
   # Default implementer write scope; `add-spec --path <glob>` overrides it per spec.
   # The change folder (.specflow/changes/<id>/**) is always appended.
@@ -72,6 +72,15 @@ hc:
   labels: {} # extra terminal labels; specflow.* is reserved
   prompt_append: {} # e.g. { all: "先读 CLAUDE.md。", reviewer: "只读审查。" }
   # report_to: orchestrator # fixed name of the orchestrator terminal; default: the dispatcher's $HC_TERMINAL_ID
+
+# What `specflow reconcile` may do after sleep, network loss or a reboot (docs/03-guides/configuration.md, 中断恢复).
+recovery:
+  enabled: false
+  auto_import: [reviewer] # add implementer only if nothing must run between a result and its import
+  max_redispatch: 2 # continuations per interrupted task
+  stable_seconds: 90 # act only after being awake this long
+  # online_command: [curl, -sS, -m, "8", -o, /dev/null, https://example.com] # exit 0 = online; unset = assume online
+  # notify_command: [notify-send, SpecFlow] # used when no orchestrator terminal can be told
 
 routing:
   planner: planner

@@ -17,6 +17,17 @@ export interface Config {
   routing?: { planner?: string; implementer?: string; reviewer?: string; overrides?: RouteOverride[] };
   subagents?: { default?: "forbidden" | "orchestrator_only"; allowed_callers?: string[]; allowed_roles?: SubagentRole[]; max_depth?: number; max_concurrency?: number; max_runtime_minutes?: number; writable_paths?: string[]; require_bounded_task?: boolean; can_spawn_subagents?: boolean; adapter?: string };
   hc?: HcConfig;
+  recovery?: RecoveryConfig;
+}
+
+// What `specflow reconcile` may do after sleep, network loss or a reboot. Off unless enabled.
+export interface RecoveryConfig {
+  enabled?: boolean;
+  auto_import?: Role[];
+  max_redispatch?: number;
+  stable_seconds?: number;
+  online_command?: string[];
+  notify_command?: string[];
 }
 
 // A generated file (e.g. Cargo.lock) that a task may change only together with one of its in-scope sources.
@@ -60,6 +71,10 @@ export function validateConfig(config: Config): void {
   if (execution?.implementer_paths !== undefined && !globList(execution.implementer_paths)) fail("execution.implementer_paths must be a list of path globs.");
   if (execution?.scope_exempt !== undefined && !globList(execution.scope_exempt)) fail("execution.scope_exempt must be a list of path globs.");
   if (execution?.derived_paths !== undefined && (!Array.isArray(execution.derived_paths) || execution.derived_paths.some((rule) => typeof rule?.path !== "string" || !rule.path || !globList(rule.when_changed) || !rule.when_changed.length))) fail("execution.derived_paths entries need path and a nonempty when_changed list.");
+  const recovery = config.recovery;
+  for (const key of ["online_command", "notify_command"] as const) if (recovery?.[key] !== undefined && (!globList(recovery[key]) || !recovery[key]!.length)) fail(`recovery.${key} must be a nonempty list of strings.`);
+  if (recovery?.auto_import !== undefined && (!Array.isArray(recovery.auto_import) || recovery.auto_import.some((role) => !["planner", "implementer", "reviewer"].includes(role)))) fail("recovery.auto_import must list planner, implementer or reviewer.");
+  for (const key of ["max_redispatch", "stable_seconds"] as const) if (recovery?.[key] !== undefined && !(Number.isInteger(recovery[key]) && recovery[key]! >= 0)) fail(`recovery.${key} must be a non-negative integer.`);
   const envNames = (value: unknown) => Array.isArray(value) && value.every((name) => typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
   const argLists = (value: unknown) => typeof value === "object" && value !== null && Object.values(value).every((args) => Array.isArray(args) && args.every((arg) => typeof arg === "string"));
   const hc = config.hc;

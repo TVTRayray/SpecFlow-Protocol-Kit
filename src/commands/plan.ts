@@ -1,7 +1,7 @@
 import { cp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { type Change, type SpecItem, type SpecState, describeChange, getSpec, heldSpecs, moveSpec, now, promoteReadySpecs, record, setPhase } from "../state.js";
-import { assertDesignReady } from "../artifacts.js";
+import { assertDesignReady, systemSpecHashes } from "../artifacts.js";
 import { implementerPaths, readConfig } from "../config.js";
 import { changeDir, flowDir, readAllChanges, readChange, saveChange } from "../store.js";
 import { type Task } from "../task.js";
@@ -54,6 +54,7 @@ export async function commandNew(changeId: string, prds: string[], labels: strin
   ]) await writeFile(join(dir, target), (await readFile(join(templatesDir, source), "utf8")).replaceAll("<change-id>", changeId));
   const proposal = join(dir, "proposal.md");
   if (sources.length) await writeFile(proposal, `${await readFile(proposal, "utf8")}\n## Input PRDs\n\n${sources.map((prd) => `- ${prd}`).join("\n")}\n`);
+  await writeYaml(join(dir, "spec-base.yaml"), await systemSpecHashes(join(flowDir(), "system-specs")));
   const change: Change = { change_id: changeId, phase: "planning", created_at: now(), updated_at: now(), specs: [], leases: [], history: [], ...(labels.length ? { labels } : {}), ...(sources.length ? { prds: sources } : {}) };
   record(change, "change_created", sources.length ? `PRDs: ${sources.join(", ")}` : "No PRD supplied");
   await saveChange(change);

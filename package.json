@@ -9,7 +9,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "check": "npm run build",
-    "test": "node --test dist/state.test.js dist/cli.test.js",
+    "test": "node --test dist/state.test.js dist/cli.test.js dist/recovery.test.js",
     "vendor": "node scripts/vendor.mjs"
   },
   "dependencies": {

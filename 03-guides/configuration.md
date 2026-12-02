@@ -13,6 +13,7 @@
 | `quality.auto_repair` | 哪些 QA 结论可自动修复、最大次数 | 只处理普通缺陷，最多 2 次 |
 | `agents` / `routing` | 角色到 adapter（`manual` 或 `hc`）的映射 | Planner、Implementer、Reviewer 分离 |
 | `hc` | herdr-core（`hc`）worker 的启动命令、模型参数、标签与汇报地址 | 唯一的自动 adapter |
+| `recovery` | 休眠、断网、重启后 `specflow reconcile` 可自动做的事 | 默认关闭 |
 | `subagents` | 可派发者、角色、嵌套、并发、时长 | 默认禁止，深度最多 1 |
 
 ## 一个混合 Agent 配置
@@ -93,11 +94,33 @@ glob 规则：`**` 跨目录，`*` 与 `?` 不跨 `/`；不含通配符的路径
 
 `execution.max_parallel_workers` 限制同一 change 的有效 lease 数量；`auto_start_next_ready_spec: true` 时，QA 通过后 runtime 会自动派发下一个已 ready 的 implementer（这次派发失败不影响导入，命令输出警告与要手动运行的 dispatch 命令）。
 
-`execution.lease_minutes` 对 hc worker 是**无人观察时的期限**：lease 到期时若 hc 报告 worker 仍在运行，runtime 在下一次写操作中续期（history 记录 `lease_renewed`），`brief` 显示 `worker alive`；worker 退出或终端消失后才按时间回收。manual 交接没有可观察的 worker，到期即回收。
+`execution.lease_minutes` 对 hc worker 是**无人观察时的期限**：lease 到期时若 hc 报告 worker 仍在运行，runtime 在下一次写操作中续期（history 记录 `lease_renewed`），`brief` 显示 `worker alive`；hc 明确答复 worker 已退出或终端不存在后才按时间回收；hc 无法询问（超时、core 未运行）时状态为 `unknown`，lease 保持不变。manual 交接没有可观察的 worker，到期即回收。期限只计机器醒着的时间（Linux），休眠与关机不消耗。
 
 当前 runtime 将 subagent 改为 `orchestrator_only`：仅编排器可派发配置允许的只读辅助任务。仍必须保持零 writable paths、深度不超过 1、有限时长，并禁止递归创建。使用 `specflow dispatch-subagent` 派发，结果只写入 handoff，不改变主 change 状态。
 
-同一 change 的写命令（dispatch、import-result、monitor、add-path 等）通过 `.specflow/changes/.<change-id>.lock` 串行执行，状态文件以先写临时文件再重命名的方式原子更新；编排者并行调用多条命令不会丢失彼此的写入。
+同一 change 的写命令（dispatch、import-result、monitor、add-path 等）通过 `.specflow/changes/.<change-id>.lock` 串行执行（`monitor` 等待期间不持锁），跨 change 的共享资源由项目锁保护（见协议“锁与租约”），状态文件以先写临时文件再重命名的方式原子更新；编排者并行调用多条命令不会丢失彼此的写入。
+
+## 中断恢复（`specflow reconcile`）
+
+机器可能休眠、断网或重启，worker 的消息也可能丢失。`reconcile` 每次都从 `state.yaml`、结果文件与 hc 实况推导下一步，可随时重复运行：
+
+| 观察到 | 动作 |
+|---|---|
+| worker 已停下或已消失，且结果文件合法 | `auto_import` 列出的角色自动导入（范围等检查不变）；其余只提示 |
+| worker 运行中 | 不动 |
+| worker `error`，在线 | 提醒一次；醒着 5 分钟后仍 `error` → 结束它并续作 |
+| worker 停下但没有结果 | 提醒一次；仍无结果 → 交给人 |
+| worker 确定消失且没有结果 | 续作：新 task、新 lease、沿用原 git 基线，同一任务最多 `max_redispatch` 次 |
+| worker `blocked`、等待决策 | 只提示人，从不代答 |
+| hc 无法询问 | 不续租、不回收、不重派 |
+| 派发中断（lease `launching`） | 按 `specflow.task` 标签接管已启动的 worker；确认没有则撤销派发（未启用 recovery 时也执行） |
+| 离线（`online_command` 非 0） | 不派发、不提醒、不重派 |
+
+`reconcile` 从不执行 `approve`、`resolve`、`archive`、`reopen-qa`、`add-path`、`approve-agent`，也不提交 git。新情况发给 `hc.report_to`（或派发者终端），收不到时用 `notify_command`；相同情况只通知一次。
+
+机器连续醒着 `stable_seconds` 后才动作，避免短暂唤醒造成误操作。定时运行用 `02-project-template/specflow-reconcile.{service,timer}`（systemd 用户单元，需人安装）。定时器的环境没有主控终端的变量，`hc.inherit_env` 需要的变量要写进 service。
+
+注意：worker 挂起但 hc 仍报 `working` 时无法识别。若项目要求导入 implementer 结果前先跑门禁或提交，不要把 `implementer` 放进 `auto_import`。
 
 ## hc adapter（herdr-core）
 

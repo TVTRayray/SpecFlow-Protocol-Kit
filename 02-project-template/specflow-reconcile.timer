@@ -1,0 +1,13 @@
+# Copy to ~/.config/systemd/user/specflow-reconcile-<project>.timer, then:
+#   systemctl --user daemon-reload && systemctl --user enable --now specflow-reconcile-<project>.timer
+# The monotonic timer stands still during suspend and fires within two minutes of waking.
+[Unit]
+Description=SpecFlow reconcile every two minutes (<project>)
+
+[Timer]
+OnStartupSec=1min
+OnUnitInactiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

@@ -1,6 +1,7 @@
 import { type Change, type Lease } from "./state.js";
 import { type Config } from "./config.js";
-import { expireLeases, renewLeases } from "./leases.js";
+import { type WorkerState } from "./hc.js";
+import { leaseExpiry, settleWith } from "./leases.js";
 
 export interface NextAction {
   kind: "dispatch" | "wait" | "operator" | "human" | "anomaly";
@@ -18,22 +19,29 @@ export function relativeTime(iso: string): string {
 }
 
 // Read-only: derives the operator's next steps from a copy of the change, settling leases exactly as the next
-// dispatch would (`alive` are overdue leases whose worker still runs, so they are renewed rather than expired).
-export function nextActions(source: Change, config: Config, alive = new Set<string>()): { change: Change; expired: Lease[]; actions: NextAction[] } {
+// dispatch would; `workers` is what hc reports about the worker behind each lease.
+export function nextActions(source: Change, config: Config, workers = new Map<string, WorkerState>()): { change: Change; expired: Lease[]; actions: NextAction[] } {
   const change = structuredClone(source);
-  renewLeases(change, alive, config, false);
   const before = change.leases;
-  expireLeases(change);
+  settleWith(change, workers, config);
   const expired = before.filter((lease) => !change.leases.includes(lease));
   const c = change.change_id;
   const actions: NextAction[] = [];
   const label = (lease: Lease) => `${lease.role === "subagent" ? `subagent:${lease.subagent_role ?? "?"}` : lease.role}${lease.spec_id ? `:${lease.spec_id}` : ""}`;
   for (const lease of expired) {
-    actions.push({ kind: "operator", spec_id: lease.spec_id, task_id: lease.task_id, detail: `Lease for ${label(lease)} task ${lease.task_id} expired ${relativeTime(lease.expires_at)}. If its worker finished, import the result now; the next dispatch reclaims the lease and rejects that result afterwards.` });
+    actions.push({ kind: "operator", spec_id: lease.spec_id, task_id: lease.task_id, detail: `Lease for ${label(lease)} task ${lease.task_id} expired ${relativeTime(new Date(leaseExpiry(lease)).toISOString())}. If its worker finished, import the result now; the next dispatch reclaims the lease and rejects that result afterwards.` });
   }
+  // Archiving moves the folder last, so an archived change still in changes/ was interrupted on the way.
+  if (change.phase === "archived") actions.push({ kind: "human", detail: "Archive was interrupted after merging; run it again to finish.", command: `specflow archive ${c}` });
   if (["archived", "cancelled"].includes(change.phase)) return { change, expired, actions };
   for (const lease of change.leases) {
-    actions.push({ kind: "wait", spec_id: lease.spec_id, task_id: lease.task_id, detail: `Wait for ${label(lease)} task ${lease.task_id} (lease expires ${relativeTime(lease.expires_at)}); import its result when the worker reports.`, command: `specflow import-result ${c} ${lease.task_id} .specflow/changes/${c}/handoffs/${lease.task_id}.result.yaml` });
+    const state = workers.get(lease.id);
+    const result = `specflow import-result ${c} ${lease.task_id} .specflow/changes/${c}/handoffs/${lease.task_id}.result.yaml`;
+    if (lease.launching) { actions.push({ kind: "operator", spec_id: lease.spec_id, task_id: lease.task_id, detail: `The launch of ${label(lease)} task ${lease.task_id} was never confirmed (interrupted or hc timed out). Find out whether its worker runs before dispatching again.`, command: "specflow reconcile" }); continue; }
+    if (state === "blocked") { actions.push({ kind: "human", spec_id: lease.spec_id, task_id: lease.task_id, detail: `The worker of ${label(lease)} task ${lease.task_id} is blocked on a permission or question; a human inspects it.` }); continue; }
+    if (state === "stopped" || state === "error" || state === "lost") { actions.push({ kind: "operator", spec_id: lease.spec_id, task_id: lease.task_id, detail: `The worker of ${label(lease)} task ${lease.task_id} is no longer working (${state}). Import its result if it wrote one; otherwise reconcile resumes or replaces it.`, command: result }); continue; }
+    if (state === "unknown") { actions.push({ kind: "wait", spec_id: lease.spec_id, task_id: lease.task_id, detail: `hc cannot be asked about ${label(lease)} task ${lease.task_id}; keep its lease and do not dispatch a replacement.`, command: result }); continue; }
+    actions.push({ kind: "wait", spec_id: lease.spec_id, task_id: lease.task_id, detail: `Wait for ${label(lease)} task ${lease.task_id} (lease expires ${relativeTime(new Date(leaseExpiry(lease)).toISOString())}); import its result when the worker reports.`, command: result });
   }
   if (change.hold) {
     actions.push({ kind: "human", detail: `Change is ${change.hold.kind}${change.hold.reason ? `: ${change.hold.reason}` : ""}. A human decides, then the operator records it.`, command: `specflow resolve ${c} <previous|planning|cancelled> --reason "<decision>"` });

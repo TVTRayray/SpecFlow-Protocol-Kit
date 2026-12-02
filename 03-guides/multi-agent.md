@@ -39,7 +39,7 @@ hc 启动失败时 dispatch 报错、不派发；只有显式 `--allow-fallback`
 ## 防止跨工具冲突
 
 - 同一 spec 同时只有一个可写 lease；换工具前必须交还或等待 lease 过期（hc worker 仍存活时 lease 会续期）。
-- 并行 worker 共用工作区时，`import-result` 把落在另一个有效任务范围内的改动记为“他人”，在那个任务导入时再检查；两个并行 spec 的 `allowed_paths` 不应重叠。
+- 并行 worker 共用工作区时，`import-result` 把落在另一个有效任务范围内的改动记为“他人”，在那个任务导入时再检查；已导入任务留下的文件内容未再变化时不计入其他任务；两个并行 spec 的 `allowed_paths` 不应重叠。
 - Reviewer 不能修改业务代码；其结论以 `reviews/` 中的结构化报告提交。
 - Agent 完成工作不等于状态推进；runtime 验证 result 和前置工件后才推进。
 - 并行 change 若修改同一 System Spec domain，归档时必须串行并检查冲突。

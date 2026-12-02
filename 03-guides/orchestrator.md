@@ -13,7 +13,7 @@
 
 - 修改业务代码，或替 worker 写 `result.yaml` / `reviews/*.md`。
 - 修改规划工件（`proposal.md`、`specs/`、`design.md`、`ux-design.md`、`docs/design/`、PRD），除非人明确授权且决定已记录。
-- 未经人明确授权运行 `approve`、`resolve`、`reopen-qa`、`archive`、`approve-agent`、`add-path`，或替 worker 回答权限/问题对话框（不用 `hc keys` / `hc send --force` 绕过 blocked）。
+- 未经人明确授权运行 `approve`、`resolve`、`reopen-qa`、`archive`、`approve-agent`、`add-path`、`rebase-specs`，或替 worker 回答权限/问题对话框（不用 `hc keys` / `hc send --force` 绕过 blocked）。
 - 用 `sleep` 轮询。等待 worker 时直接结束本轮；worker 的 `hc send` 报告和 hc 的 blocked/error/exited 通知会作为下一条输入唤醒你。
 - 关闭不是你派发的终端；`hc server stop/restart`。
 - 编辑 `.spec-workflow/`（只读；runtime 需要改动时告诉人，由人在 kit 中修改后重新安装）。
@@ -37,6 +37,7 @@ D=.specflow/changes/$C
 | 派发 | `$SF dispatch $C implementer\|reviewer --spec <id>` |
 | worker 状态 | `$SF monitor $C <T>`；屏幕 `hc read <t> --lines 0` |
 | 导入 | `$SF import-result $C <T> $D/handoffs/<T>.result.yaml` |
+| 中断后对账（休眠、断网、重启） | `$SF reconcile` |
 | 手动交接提示词 | `$SF prompt $C <T>` |
 
 ## 3. 主循环
@@ -72,6 +73,10 @@ D=.specflow/changes/$C
 2. 权限请求：向人说明命令做什么、风险判断；Claude Code 的权限框会在约 2 分钟后自动拒绝，提醒人尽快处理。结束本轮。
 3. 越界请求（写 `allowed_paths` 之外、push、删除用户数据等）：标记 `BLOCKED-RISK` 告知人。
 4. 需求/设计提问：升级（§6）。
+
+### launch outcome unknown
+
+dispatch 报 `hc launch outcome unknown`，或 `next` 显示 launch 未确认：不要重新派发，运行 `$SF reconcile`，由 runtime 接管已启动的 worker 或撤销派发。
 
 ### error
 
@@ -138,4 +143,4 @@ hc run --keep --name orchestrator --label herdr.space=<space-id> --label herdr.t
 
 hc worker 存活时 lease 会续期；lease 过期说明 worker 已退出或终端消失。
 
-先看 worktree 是否有未提交的改动，再向人报告。由人决定等待 lease 过期后重新派发（新 worker 先盘点已有改动再续作），不要重复派发。
+先看 worktree 是否有未提交的改动，再向人报告。未启用 `recovery` 时由人决定等待 lease 过期后重新派发（新 worker 先盘点已有改动再续作），不要重复派发。启用后 `reconcile` 会自动续作，最多 `max_redispatch` 次，超过则通知人；收到它的消息后先 `brief` 再继续。hc 无法询问（`unknown`）时不要下“worker 已死”的结论。

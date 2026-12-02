@@ -2,6 +2,8 @@
 // in the specs. Every state change goes through moveSpec / setPhase, which enforce the transition tables below.
 // docs: 01-methodology/state-machine.md mirrors these tables, and a test keeps them equal.
 
+import { type Stamp } from "./clock.js";
+
 export type Role = "planner" | "implementer" | "reviewer";
 export type SubagentRole = "codebase_researcher" | "test_auditor" | "independent_reviewer";
 
@@ -31,6 +33,12 @@ export interface Lease {
   subagent_role?: SubagentRole;
   spec_id?: string;
   expires_at: string;
+  // When the lease was granted or renewed, so time asleep is not counted against it.
+  granted?: Stamp;
+  // The worker launch has not been confirmed yet; reconcile finds out whether it happened.
+  launching?: boolean;
+  // Reconcile's reminder to a worker that stopped without a result.
+  nudge?: Stamp;
   // The spec state to restore when this lease ends without a result.
   previous_spec_state?: SpecState;
 }
