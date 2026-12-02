@@ -37,6 +37,8 @@ D=.specflow/changes/$C
 | 派发 | `$SF dispatch $C implementer\|reviewer --spec <id>` |
 | worker 状态 | `$SF monitor $C <T>`；屏幕 `hc read <t> --lines 0` |
 | 导入 | `$SF import-result $C <T> $D/handoffs/<T>.result.yaml` |
+| 提交被接受的实现（`pipeline`） | `$SF commit $C --task <T> -m "..."` |
+| worker 确定消失时续作 | `$SF continue $C <T>` |
 | 中断后对账（休眠、断网、重启） | `$SF reconcile` |
 | 手动交接提示词 | `$SF prompt $C <T>` |
 
@@ -49,7 +51,7 @@ D=.specflow/changes/$C
 | 类型 | 动作 |
 |---|---|
 | `dispatch` | 派发（§4）。若项目规定"QA 通过后先提交"，确认上一个 spec 已提交再派发 |
-| `wait` | 有 worker 在跑，结束本轮。hc worker 存活时 lease 自动续期（`brief` 显示 `worker alive`），不需要你处理 |
+| `wait` | 有 worker 在跑，或 spec 在等依赖的 QA。若没有其他动作，结束本轮。hc worker 存活时 lease 自动续期（`brief` 显示 `worker alive`），不需要你处理 |
 | `operator` | 你检查后执行：过期 lease（worker 已退出或终端消失）→ 看旧 worker 是否其实已完成，有结果就先导入；`submit-plan`/`validate` → 先检查工件 |
 | `human` | 升级给人（§6），结束本轮 |
 | `anomaly` | 不要自行修状态；把 `brief` 输出和 history 证据交给人 |
@@ -93,7 +95,8 @@ dispatch 报 `hc launch outcome unknown`，或 `next` 显示 launch 未确认：
    - 列出越界文件：不合理的改动 → `hc send <t>` 让 worker 恢复它们；合理但遗漏的范围 → 问人是否 `add-path`（有运行中的任务也可以加，会同时扩大该任务），批准后重新导入。不要自己 `git checkout` 恢复 worker 的改动。
    - 其他缺失（报告未填、Verdict 不一致、planner 缺少或写错 `proposed_specs` 等）→ `hc send <t>` 让同一 worker 按拒绝原因补全。
 4. **仅在导入成功后**清理：`hc kill <t> && hc rm <t>`（与导入用 `&&` 串联）。导入输出 `auto-dispatch ... failed` 只是下一个 spec 未派发，导入本身已成功，照常清理后按 §4 派发。
-5. 按新状态继续主循环；每个 spec 到达 `qa_passed`、`repair`、`decision_required` 时给人一行里程碑消息。
+5. `pipeline` 下，导入 implementer 结果后立即 `$SF commit $C --task <T> -m "..."`，再按 `next` 派发 reviewer 和下一个 implementer（通常各一个）。门禁在导入前跑。提交其他工件（QA 报告、状态）用不带 `--task` 的 `$SF commit`；不要用 `git add -A`。reviewer 因 worktree 有改动被拒时，让它自己删除。
+6. 按新状态继续主循环；每个 spec 到达 `qa_passed`、`repair`、`decision_required` 时给人一行里程碑消息。
 
 ## 6. 升级
 
@@ -143,4 +146,4 @@ hc run --keep --name orchestrator --label herdr.space=<space-id> --label herdr.t
 
 hc worker 存活时 lease 会续期；lease 过期说明 worker 已退出或终端消失。
 
-先看 worktree 是否有未提交的改动，再向人报告。未启用 `recovery` 时由人决定等待 lease 过期后重新派发（新 worker 先盘点已有改动再续作），不要重复派发。启用后 `reconcile` 会自动续作，最多 `max_redispatch` 次，超过则通知人；收到它的消息后先 `brief` 再继续。hc 无法询问（`unknown`）时不要下“worker 已死”的结论。
+先看工作区是否有未提交的改动和结果文件，再向人报告。有结果就导入；没有结果且 hc 明确答复 worker 已消失时，人同意后运行 `$SF continue $C <T>`：立即以新 lease 续作，沿用原 git 基线，不必等 lease 过期。worker 仍在但停住时，先 `hc send` 提醒，仍无效再由人决定是否 `hc kill` 后续作。启用后 `reconcile` 会自动续作，最多 `max_redispatch` 次，超过则通知人；收到它的消息后先 `brief` 再继续。hc 无法询问（`unknown`）时不要下“worker 已死”的结论。

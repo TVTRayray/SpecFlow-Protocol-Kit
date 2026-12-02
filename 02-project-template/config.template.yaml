@@ -19,7 +19,10 @@ artifacts:
 
 execution:
   sequential_specs: true
-  max_active_changes: 1
+  # pipeline: true # write one spec while another is reviewed (configuration.md, 写审流水线)
+  # worktree_dir: <dir> # parent of the review worktree; default ~/.cache/specflow
+  max_active_changes: 1 # 2 = the next change may be planned while one executes
+  max_executing_changes: 1 # approve waits until the executing change is archived
   max_parallel_workers: 2
   auto_start_next_ready_spec: true
   lease_minutes: 45 # awake minutes. hc workers: renewed while the worker is alive; manual handoffs: a hard deadline

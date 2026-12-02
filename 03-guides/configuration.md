@@ -100,6 +100,32 @@ glob 规则：`**` 跨目录，`*` 与 `?` 不跨 `/`；不含通配符的路径
 
 同一 change 的写命令（dispatch、import-result、monitor、add-path 等）通过 `.specflow/changes/.<change-id>.lock` 串行执行（`monitor` 等待期间不持锁），跨 change 的共享资源由项目锁保护（见协议“锁与租约”），状态文件以先写临时文件再重命名的方式原子更新；编排者并行调用多条命令不会丢失彼此的写入。
 
+## 写审流水线（`execution.pipeline`）
+
+一个 spec 在主工作区实现的同时，另一个 spec 在独立 worktree 里被审查。只有一个 writer，因此不需要合并。
+
+```yaml
+execution:
+  sequential_specs: true       # 必须
+  pipeline: true
+  max_parallel_workers: 2      # 至少 2：一写一审
+  # worktree_dir: ../wt        # 可选；默认 ~/.cache/specflow（$XDG_CACHE_HOME）
+```
+
+- 导入 implementer 结果后必须运行 `specflow commit <change> --task <T> -m "..."` 才能继续派发。它只提交该任务被接受的文件和 change 目录；文件在接受后又被改动则拒绝。流水线中不要用 `git add -A`：它会把另一个 worker 未完成的改动一起提交。
+- 审查 worktree 每个项目一个，复用以保留构建缓存；每次派发 reviewer 时强制切到被审提交并清除未被忽略的文件，不要在里面放东西。被 git 忽略的内容（`target/`、`node_modules/`、`.env` 等）首次需要重新生成，测试命令必须能在干净检出中运行。
+- 放行与返修规则见 `docs/01-methodology/state-machine.md`。planner 用 `release: implemented`（或 `add-spec --release implemented`）声明哪些 spec 可以提前放行下游，由人在计划审批时确认。
+- 启用或关闭都要在没有任务运行时进行。
+
+## 提前规划下一个 change
+
+`max_active_changes: 2` 加 `max_executing_changes: 1`：一个 change 执行期间可以创建并规划下一个，但在前一个归档之前不能 `approve`。
+
+- planner 的输入包含正在执行的 change 的 Delta Spec；写入范围检查不把两个 change 的文件算到对方头上。
+- 有其他 change 的任务在运行时不能归档，先导入它们的结果。
+- `approve` 时若 delta 所改的 requirement 已被归档的 change 改写，则拒绝：对齐 delta 后由人运行 `rebase-specs`。
+- 计划针对的是当时的代码：前一个 change 归档后，审批前应对照实际结果复核一遍。
+
 ## 中断恢复（`specflow reconcile`）
 
 机器可能休眠、断网或重启，worker 的消息也可能丢失。`reconcile` 每次都从 `state.yaml`、结果文件与 hc 实况推导下一步，可随时重复运行：

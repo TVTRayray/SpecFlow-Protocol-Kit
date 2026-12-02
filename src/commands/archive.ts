@@ -3,7 +3,7 @@ import { join, relative } from "node:path";
 import { type Change, now, record, setPhase, specDomain } from "../state.js";
 import { type Requirement, type SpecHashes, assertDesignQa, contentHash, hasDeltaRequirements, parseDelta, parseDesignImpact, parseSystemRequirements, renderSystemSpec, systemSpecHashes } from "../artifacts.js";
 import { type Config, readConfig } from "../config.js";
-import { changeDir, flowDir, readChange, saveChange, updateProjectIndex, withProjectLock } from "../store.js";
+import { changeDir, flowDir, readAllChanges, readChange, saveChange, updateProjectIndex, withProjectLock } from "../store.js";
 import { exists, fail, readYaml, writeAtomic, writeYaml } from "../util.js";
 
 export async function archiveArtifactErrors(change: Change, config: Config, source: string): Promise<string[]> {
@@ -40,7 +40,7 @@ interface DomainPlan {
 // targets system-specs/<domain>.md (domain defaults to the spec id); specs sharing a domain apply in plan order,
 // so a later spec may modify what an earlier one added. A delta file that belongs to no spec keeps its file name as
 // the domain. Returns every problem instead of stopping at the first, so validate can report them all.
-export async function planArchive(change: Change, source: string, project = process.cwd()): Promise<{ plans: DomainPlan[]; errors: string[] }> {
+export async function planArchive(change: Change, source: string, project = process.cwd()): Promise<{ plans: DomainPlan[]; errors: string[]; moved: string[] }> {
   const files = (await readdir(join(source, "specs"))).filter((entry) => entry.endsWith(".md")).sort();
   const sources = [
     ...change.specs.map((spec) => ({ file: `${spec.id}.md`, domain: specDomain(spec), label: spec.id })),
@@ -51,7 +51,8 @@ export async function planArchive(change: Change, source: string, project = proc
   // applying this delta anyway would silently drop that change. Changes from before spec-base.yaml are not checked.
   const basePath = join(source, "spec-base.yaml");
   const base = (await exists(basePath)) ? await readYaml<SpecHashes>(basePath) : undefined;
-  const moved = new Set<string>();
+  const changedSince = new Set<string>();
+  const moved: string[] = [];
   const domains = new Map<string, { requirements: Map<string, Requirement>; actions: string[] }>();
   for (const { file, domain, label } of sources) {
     if (!files.includes(file)) { errors.push(`${label}: missing Delta Spec specs/${file}`); continue; }
@@ -60,7 +61,7 @@ export async function planArchive(change: Change, source: string, project = proc
     if (!domains.has(domain)) {
       const current = join(flowDir(project), "system-specs", `${domain}.md`);
       const requirements = (await exists(current)) ? parseSystemRequirements(await readFile(current, "utf8")) : new Map<string, Requirement>();
-      if (base) for (const { name, body } of requirements.values()) if (base[domain]?.[name] !== contentHash(body)) moved.add(`${domain}\n${name}`);
+      if (base) for (const { name, body } of requirements.values()) if (base[domain]?.[name] !== contentHash(body)) changedSince.add(`${domain}\n${name}`);
       domains.set(domain, { requirements, actions: [] });
     }
     const target = domains.get(domain)!;
@@ -69,8 +70,8 @@ export async function planArchive(change: Change, source: string, project = proc
         errors.push(`${label} -> ${domain}: ${operation} requirement ${shouldExist ? "does not exist" : "already exists"}: ${requirement.name}`);
         return;
       }
-      if (shouldExist && moved.delete(`${domain}\n${requirement.name}`)) {
-        errors.push(`${label} -> ${domain}: ${operation} requirement changed in the System Spec since this change was created: ${requirement.name}. Realign the delta with the current text, then specflow rebase-specs.`);
+      if (shouldExist && changedSince.delete(`${domain}\n${requirement.name}`)) {
+        moved.push(`${label} -> ${domain}: ${operation} requirement changed in the System Spec since this change was created: ${requirement.name}. Realign the delta with the current text, then specflow rebase-specs.`);
         return;
       }
       change();
@@ -81,7 +82,7 @@ export async function planArchive(change: Change, source: string, project = proc
     for (const requirement of delta.removed) apply("REMOVED", requirement, true, () => target.requirements.delete(requirement.name));
   }
   const plans = [...domains].map(([domain, { requirements, actions }]) => ({ domain, output: renderSystemSpec(domain, requirements), actions }));
-  return { plans, errors };
+  return { plans, errors: [...errors, ...moved], moved };
 }
 
 // Merging writes several files and then moves the folder, so the decided outcome is written down first. Running archive
@@ -108,6 +109,9 @@ async function archive(changeId: string): Promise<void> {
   const resuming = await exists(journalPath);
   if (change.phase !== "awaiting_archive_approval" && !(resuming && change.phase === "archived")) fail(`Cannot archive change in phase ${change.phase}.`);
   if (!resuming) {
+    // Another change's worker reads the System Specs and is checked against the files it started from.
+    const busy = (await readAllChanges()).filter((item) => item.change_id !== changeId && item.leases.length);
+    if (busy.length) fail(`Cannot archive while tasks of ${busy.map((item) => item.change_id).join(", ")} are running.`);
     const { plans, errors: mergeErrors } = await planArchive(change, source);
     const archiveErrors = [...await archiveArtifactErrors(change, config, source), ...mergeErrors];
     if (archiveErrors.length) fail(`Cannot archive:\n${archiveErrors.map((error) => `- ${error}`).join("\n")}`);

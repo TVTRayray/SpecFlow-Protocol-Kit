@@ -44,7 +44,7 @@ SF=.spec-workflow/bin/specflow
 - 每个 change 列出覆盖的需求编号（R1、R2…；PRD 没有编号时引用章节）和依赖顺序；
 - 所有 change 都用 `--prd` 指向同一份 PRD，由 proposal 写明本次覆盖范围。
 
-`max_active_changes` 默认为 1：先只创建第一个 change，后续 change 在前一个归档后再创建。
+`max_active_changes` 默认为 1：先只创建第一个 change，后续 change 在前一个归档后再创建（要在执行期间提前规划下一个，见配置参考“提前规划下一个 change”）。
 
 ## 4. 请人确认（必须等待答复）
 

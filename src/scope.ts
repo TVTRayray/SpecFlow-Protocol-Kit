@@ -2,7 +2,7 @@ import { readdir, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { type Change, record } from "./state.js";
 import { type Config } from "./config.js";
-import { changeDir } from "./store.js";
+import { changeDir, readAllChanges } from "./store.js";
 import { type Task } from "./task.js";
 import { execFile, fail, readYaml, writeYaml } from "./util.js";
 
@@ -147,17 +147,28 @@ export async function assertTaskScope(change: Change, task: Task, config: Config
     console.error(`specflow: warning: task ${task.task_id} has no git baseline; its writes were not checked against allowed_paths.`);
     return;
   }
+  // A task in its own worktree answers for that worktree alone, where nothing but ignored build output may appear.
+  if (task.workspace) {
+    const touched = [...(await changedSinceBaseline(task.scope_baseline, task.workspace)).keys()].filter((path) => !anyGlob(config.execution?.scope_exempt ?? [], path));
+    if (touched.length) fail(`Task ${task.task_id} changed files in its review worktree ${task.workspace}:\n${touched.map((path) => `- ${path}`).join("\n")}\nRemove them (reports belong in ${task.control_root}); then import again.`);
+    return record(change, "scope_checked", `${task.task_id}: review worktree unchanged at ${task.commit}`);
+  }
   const files = await changedSinceBaseline(task.scope_baseline, process.cwd());
   const handoffs = join(changeDir(change.change_id), "handoffs");
   const concurrent: Task[] = [];
-  for (const entry of (await readdir(handoffs)).filter((name) => name.endsWith(".yaml") && !name.endsWith(".result.yaml"))) {
-    const other = await readYaml<Task>(join(handoffs, entry));
-    if (other.task_id === task.task_id) continue;
-    if (change.leases.some((lease) => lease.task_id === other.task_id)) concurrent.push(other);
-    // A task accepted while this one ran: its files are its own as long as they still hold what it left.
-    else if (other.imported && task.dispatched_at && other.imported.at >= task.dispatched_at) {
-      for (const [path, hash] of Object.entries(other.imported.files)) if (files.has(path) && files.get(path) === hash && !anyGlob(task.allowed_paths, path)) files.delete(path);
+  for (const active of [change, ...(await readAllChanges()).filter((item) => item.change_id !== change.change_id)]) {
+    const dir = join(changeDir(active.change_id), "handoffs");
+    for (const entry of (await readdir(dir).catch(() => [])).filter((name) => name.endsWith(".yaml") && !name.endsWith(".result.yaml"))) {
+      const other = await readYaml<Task>(join(dir, entry));
+      if (other.task_id === task.task_id || other.workspace) continue;
+      if (active.leases.some((lease) => lease.task_id === other.task_id)) concurrent.push(other);
+      // A task accepted while this one ran: its files are its own as long as they still hold what it left.
+      else if (other.imported && task.dispatched_at && other.imported.at >= task.dispatched_at) {
+        for (const [path, hash] of Object.entries(other.imported.files)) if (files.has(path) && files.get(path) === hash && !anyGlob(task.allowed_paths, path)) files.delete(path);
+      }
     }
+    // The runtime itself writes the folders of the other changes while this task runs.
+    if (active !== change) for (const path of [...files.keys()]) if (path.startsWith(`.specflow/changes/${active.change_id}/`) || path.startsWith(`.specflow/changes/.${active.change_id}.lock`)) files.delete(path);
   }
   const changed = [...files.keys()];
   const report = checkScope(task, changed, config, concurrent);
@@ -167,7 +178,7 @@ export async function assertTaskScope(change: Change, task: Task, config: Config
       : "";
     fail(`Task ${task.task_id} changed files outside its allowed_paths:\n${report.outside.map((path) => `- ${path}`).join("\n")}\nRevert them${widen}; then import again.`);
   }
-  const own = changed.filter((path) => !report.concurrent.includes(path) && !path.startsWith(".specflow/"));
+  const own = changed.filter((path) => !report.concurrent.includes(path) && !report.exempt.includes(path) && !path.startsWith(".specflow/"));
   task.imported = { at: new Date().toISOString(), files: Object.fromEntries(own.map((path) => [path, files.get(path) ?? null])) };
   await writeYaml(join(handoffs, `${task.task_id}.yaml`), task);
   const notes = [report.derived.length ? `derived: ${report.derived.join(", ")}` : "", report.concurrent.length ? `other tasks: ${report.concurrent.join(", ")}` : "", report.exempt.length ? `exempt: ${report.exempt.join(", ")}` : ""].filter(Boolean);

@@ -73,6 +73,8 @@ proposal → delta specs → design / tasks → implementation → QA → archiv
 - **System Spec 基线**：`new` 把各 requirement 的哈希记入 `spec-base.yaml`。归档时，MODIFIED / REMOVED 指向的 requirement 若已被其他 change 改写则拒绝；由 planner 或人按现有文本对齐 delta 后，运行 `rebase-specs <change> --reason "..." --confirm`（人授权）。没有该文件的旧 change 不检查。
 - **归档可续做**：先写 `archive-journal.yaml` 再合并；中断后重新运行 `archive` 完成同一结果，期间 System Spec 被他人修改则停止。
 
+- **固定提交审查**（`execution.pipeline`）：implementer 结果导入后先由 `specflow commit` 只提交该任务被接受的文件，reviewer 在独立 worktree 中审查这个提交；导入 reviewer 结果时该 worktree 不得有未被忽略的改动。
+
 ### 锁与租约
 
 三种机制各管一件事，不互相替代：

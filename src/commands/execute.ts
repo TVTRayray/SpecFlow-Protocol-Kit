@@ -1,23 +1,26 @@
 import { cp, readFile, readdir, rm } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
-import { type Change, type Role, type SpecItem, type SubagentRole, completeIfAllPassed, describeChange, getSpec, holdSpec, moveSpec, promoteReadySpecs, record, setPhase, specDomain } from "../state.js";
+import { type Change, type Role, type SpecItem, type SubagentRole, completeIfAllPassed, dependenciesPassed, describeChange, getSpec, holdSpec, moveSpec, promoteReadySpecs, record, setPhase, specDomain } from "../state.js";
 import { assertDesignQa, assertDesignReady, completedArtifact, reportVerdicts } from "../artifacts.js";
 import { ADAPTERS, type Config, implementerPaths, readConfig, resolveRoute } from "../config.js";
-import { describeRuntime, findHcWorker, hcCommand, hcCommandLine, hcStatus, launchCertainlyFailed, launchHcWorker } from "../hc.js";
+import { describeRuntime, findHcWorker, hcCommand, hcCommandLine, hcStatus, launchCertainlyFailed, launchHcWorker, workerState } from "../hc.js";
 import { ensureNoActiveLease, leaseOverdue, leaseTerm, releaseLease, settleLeases } from "../leases.js";
-import { assertTaskScope, scopeBaseline } from "../scope.js";
+import { assertTaskScope, git, nulList, scopeBaseline, worktreeBlobs } from "../scope.js";
 import { registerSpecs } from "./plan.js";
-import { changeDir, flowDir, readChange, saveChange, withChangeLock } from "../store.js";
+import { changeDir, flowDir, readAllChanges, readChange, saveChange, withChangeLock } from "../store.js";
+import { headCommit, prepareReviewWorktree } from "../worktree.js";
 import { type Result, type Task, taskPrompt, validateResult } from "../task.js";
 import { exists, fail, id, readYaml, templatesDir, writeYaml } from "../util.js";
 
-// Read-only references outside the change: the System Spec a spec's delta will merge into (so MODIFIED and
-// REMOVED requirements can be checked against what exists), or every System Spec for a planner.
-// Read-only references outside the change: the PRDs and all System Specs for change-wide work (planning,
-// spec-less subagents), and the System Spec of its own domain for work on one spec.
+// Read-only references outside the change: the PRDs, all System Specs and the Delta Specs of changes still being
+// executed for change-wide work (planning, spec-less subagents), and the System Spec of its own domain for work on one
+// spec (so MODIFIED and REMOVED requirements can be checked against what exists).
 async function taskContext(change: Change, spec?: SpecItem): Promise<string[]> {
   const dir = join(flowDir(), "system-specs");
-  if (!spec) return [...(change.prds ?? []), ...((await exists(dir)) && (await readdir(dir)).some((entry) => entry.endsWith(".md")) ? [".specflow/system-specs/"] : [])];
+  if (!spec) {
+    const ahead = (await readAllChanges()).filter((item) => item.change_id !== change.change_id && ["executing", "awaiting_archive_approval"].includes(item.phase));
+    return [...(change.prds ?? []), ...((await exists(dir)) && (await readdir(dir)).some((entry) => entry.endsWith(".md")) ? [".specflow/system-specs/"] : []), ...ahead.map((item) => `.specflow/changes/${item.change_id}/specs/`)];
+  }
   const current = `.specflow/system-specs/${specDomain(spec)}.md`;
   return (await exists(join(process.cwd(), current))) ? [current] : [];
 }
@@ -46,6 +49,13 @@ export async function commandDispatch(changeId: string, role: Role, specId?: str
     if (role === "implementer" && !["ready", "repairing"].includes(spec.state)) fail(`Spec ${spec.id} is not ready for implementation (${spec.state}).`);
     if (role === "reviewer" && spec.state !== "reviewing") fail(`Spec ${spec.id} is not ready for review (${spec.state}).`);
     ensureNoActiveLease(change, spec.id);
+    if (role === "reviewer" && !dependenciesPassed(change, spec)) fail(`Spec ${spec.id} cannot be reviewed before its dependencies passed QA.`);
+    if (config.execution?.pipeline) {
+      const pending = change.specs.find((item) => item.uncommitted);
+      if (pending) fail(`Commit the accepted implementation of ${pending.id} first: specflow commit ${changeId} --task ${pending.uncommitted} -m "<message>"`);
+      const same = change.leases.find((lease) => lease.role === role);
+      if (same) fail(`Cannot dispatch: the pipeline has one ${role === "reviewer" ? "reviewer" : "writer"} and ${same.task_id} is running.`);
+    }
   } else {
     if (change.phase !== "planning") fail(`Planner can only be dispatched while planning (currently ${change.phase}).`);
     ensureNoActiveLease(change);
@@ -59,7 +69,17 @@ export async function commandDispatch(changeId: string, role: Role, specId?: str
   if (role !== "planner") for (const artifact of ["design.md", "ux-design.md"]) if (await completedArtifact(changeDir(changeId), artifact)) designInputs.push(artifact);
   const changeGlob = `.specflow/changes/${changeId}/**`;
   // A continuation answers for everything since the interrupted task started, so it keeps that task's baseline.
-  const baseline = continues?.scope_baseline ?? await scopeBaseline(process.cwd());
+  let baseline = continues?.scope_baseline ?? await scopeBaseline(process.cwd());
+  const review: Pick<Task, "workspace" | "control_root" | "commit" | "rechecks"> = {};
+  if (role === "reviewer" && config.execution?.pipeline) {
+    // The slot is shared by the project; preparing it under a running reviewer would pull its files away.
+    const other = (await readAllChanges()).find((item) => item.change_id !== changeId && item.leases.some((lease) => lease.role === "reviewer"));
+    if (other) fail(`Cannot dispatch: the review worktree is used by ${other.change_id}.`);
+    const commit = continues?.commit ?? change.commit ?? await headCommit(process.cwd());
+    const workspace = await prepareReviewWorktree(config, process.cwd(), commit);
+    Object.assign(review, { workspace, control_root: process.cwd(), commit, ...(spec?.rechecks?.length ? { rechecks: spec.rechecks } : {}) });
+    baseline = await scopeBaseline(workspace);
+  }
   const task: Task = {
     task_id: taskId, change_id: changeId, role, ...(spec ? { target_spec: spec.id } : {}), adapter: adapterName, lease_id: leaseId,
     inputs: role === "planner" ? ["proposal.md"] : ["proposal.md", "tasks.md", `specs/${spec?.id}.md`, ...designInputs],
@@ -67,6 +87,7 @@ export async function commandDispatch(changeId: string, role: Role, specId?: str
     allowed_paths: role === "implementer" ? [...(spec?.paths?.length ? spec.paths : implementerPaths(config)), changeGlob] : [changeGlob],
     expected_outputs: role === "reviewer" ? ["qa_report", "result"] : ["result"], test_commands: config.quality?.test_commands ?? [], next_on_success: role === "implementer" ? "reviewing" : "ready", subagents: "forbidden",
     ...(baseline ? { scope_baseline: baseline } : {}),
+    ...review,
     dispatched_at: continues?.dispatched_at ?? new Date().toISOString(),
     ...(continues ? { continues: continues.task_id, attempt: (continues.attempt ?? 0) + 1 } : {}),
   };
@@ -116,6 +137,49 @@ export async function commandDispatch(changeId: string, role: Role, specId?: str
   if (fallback) console.error(`specflow: warning: ${fallback}; falling back to a manual handoff.`);
   const worker = task.runtime ? ` ${describeRuntime(task.runtime)}.` : ` Manual handoff: specflow prompt ${changeId} ${taskId}.`;
   console.log(`Dispatched ${role} task ${taskId}. Handoff: .specflow/changes/${changeId}/handoffs/${taskId}.yaml.${worker}`);
+}
+
+// Replaces a worker that is certainly gone without a result, on request: the manual counterpart of reconcile.
+export async function commandContinue(changeId: string, taskId: string): Promise<void> {
+  const change = await readChange(changeId);
+  const lease = change.leases.find((item) => item.task_id === taskId) ?? fail(`Task ${taskId} has no active lease.`);
+  if (lease.launching) fail(`The launch of ${taskId} is unconfirmed; run specflow reconcile first.`);
+  if (lease.role === "subagent") fail("A subagent task is not continued; dispatch a new one.");
+  const handoffs = join(changeDir(changeId), "handoffs");
+  const task = await readYaml<Task>(join(handoffs, `${taskId}.yaml`));
+  if (await exists(join(handoffs, `${taskId}.result.yaml`))) fail(`Task ${taskId} wrote a result; import it, or remove it if it is unusable.`);
+  const state = await workerState(task.runtime, process.cwd());
+  if (state !== "lost") fail(`Cannot continue ${taskId}: its worker is ${state === "none" ? "not run by hc" : state}, not gone.${["stopped", "error"].includes(state) ? ` End it first: hc kill ${task.runtime!.address}` : ""}`);
+  await commandDispatch(changeId, task.role as Role, task.target_spec, false, task);
+}
+
+// Commits exactly what an accepted task left behind (and the change folder), never another worker's unfinished files.
+export async function commandCommit(changeId: string, message: string, taskId?: string): Promise<void> {
+  if (!message.trim()) fail("commit requires -m <message>.");
+  const change = await readChange(changeId);
+  const project = process.cwd();
+  const top = (await git(["rev-parse", "--show-toplevel"], project)).trim();
+  const inTop = (path: string) => relative(top, join(project, path));
+  const paths = [`.specflow/changes/${changeId}`, ".specflow/state.yaml"].map(inTop);
+  const spec = taskId ? change.specs.find((item) => item.uncommitted === taskId) ?? fail(`Task ${taskId} has no accepted, uncommitted implementation.`) : undefined;
+  if (taskId) {
+    const { imported } = await readYaml<Task>(join(changeDir(changeId), "handoffs", `${taskId}.yaml`));
+    const accepted = Object.entries(imported?.files ?? {}).map(([path, hash]) => [inTop(path), hash] as const);
+    const current = await worktreeBlobs(accepted.map(([path]) => path), top);
+    const drifted = accepted.filter(([path, hash]) => current[path] !== hash).map(([path]) => path);
+    if (drifted.length) fail(`Files changed after ${taskId} was accepted:\n${drifted.map((path) => `- ${path}`).join("\n")}`);
+    paths.push(...accepted.map(([path]) => path));
+  }
+  const dirty = nulList(await git(["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", ...paths], top)).map((entry) => entry.slice(3));
+  if (dirty.length) {
+    await git(["--literal-pathspecs", "add", "-A", "--", ...dirty], top);
+    await git(["--literal-pathspecs", "commit", "--quiet", "-m", message, "--only", "--", ...dirty], top);
+  }
+  change.commit = await headCommit(project);
+  if (spec) delete spec.uncommitted;
+  record(change, "committed", `${change.commit.slice(0, 12)}${taskId ? `: ${taskId}` : ""}`);
+  await saveChange(change);
+  console.log(`${dirty.length ? `Committed ${dirty.length} file(s)` : "Nothing new to commit"}; ${changeId} is at ${change.commit.slice(0, 12)}.`);
 }
 
 async function confirmLaunch(change: Change, task: Task): Promise<void> {
@@ -231,6 +295,7 @@ export async function commandImportResult(changeId: string, taskId: string, resu
   await assertTaskScope(change, task, config);
   if (leaseOverdue(matchingLease!)) record(change, "late_result_imported", `${task.lease_id}:${taskId}`);
   const sequential = config.execution?.sequential_specs ?? true;
+  const pipeline = config.execution?.pipeline === true;
   if (result.outcome === "blocked" || result.outcome === "needs_decision") {
     const kind = result.outcome === "blocked" ? "blocked" : "decision_required";
     const reason = result.summary ?? result.outcome;
@@ -248,6 +313,13 @@ export async function commandImportResult(changeId: string, taskId: string, resu
     const spec = getSpec(change, task.target_spec!);
     moveSpec(spec, "reviewing");
     record(change, "implementation_completed", spec.id);
+    if (pipeline) {
+      if (task.scope_baseline) spec.uncommitted = taskId;
+      // Specs already built on this one were built on what a repair has just changed.
+      if (matchingLease!.previous_spec_state === "repairing") {
+        for (const item of change.specs) if (item.depends_on.includes(spec.id) && ["implementing", "reviewing", "repairing", "decision_required", "blocked"].includes(item.state)) item.rechecks = [...new Set([...(item.rechecks ?? []), spec.id])];
+      }
+    }
   } else if (task.role === "subagent") {
     record(change, "subagent_completed", `${task.subagent_role}:${taskId}`);
   } else if (task.role === "reviewer") {
@@ -264,7 +336,8 @@ export async function commandImportResult(changeId: string, taskId: string, resu
     if (verdict === "pass") {
       moveSpec(spec, "qa_passed");
       record(change, "qa_passed", spec.id);
-      promoteReadySpecs(change, sequential);
+      delete spec.rechecks;
+      promoteReadySpecs(change, sequential, pipeline);
       completeIfAllPassed(change);
     } else if (verdict === "repair") {
       const repair = config.quality?.auto_repair;
@@ -284,6 +357,7 @@ export async function commandImportResult(changeId: string, taskId: string, resu
     setPhase(change, "awaiting_plan_approval");
     record(change, "plan_submitted", `planner:${taskId}`);
   }
+  if (pipeline && change.phase === "executing") promoteReadySpecs(change, sequential, true);
   const canonicalResult = join(changeDir(changeId), "handoffs", `${taskId}.result.yaml`);
   if (resolve(resultPath) !== resolve(canonicalResult)) await cp(resolve(resultPath), canonicalResult);
   leaseIndex = change.leases.findIndex((lease) => lease.id === task.lease_id);

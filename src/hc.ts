@@ -98,7 +98,7 @@ export async function launchHcWorker(task: Task, hc: HcConfig, inheritedReport?:
   const name = hcWorkerName(role, task.target_spec, task.task_id);
   const labels: Record<string, string> = { ...(hc.labels ?? {}), "specflow.change": task.change_id, "specflow.task": task.task_id, "specflow.role": role, ...(task.target_spec ? { "specflow.spec": task.target_spec } : {}) };
   const response = await hcCommand([
-    "run", "--bg", "--json", "--name", name, "--cwd", process.cwd(),
+    "run", "--bg", "--json", "--name", name, "--cwd", task.workspace ?? process.cwd(),
     ...(hc.outlive_parent === false ? [] : ["--outlive-parent"]),
     ...Object.entries(labels).flatMap(([key, value]) => ["--label", `${key}=${value}`]),
     "--", ...(forwarded.length ? ["env", ...forwarded] : []), ...command, prompt,

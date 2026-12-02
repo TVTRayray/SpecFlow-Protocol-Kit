@@ -38,8 +38,8 @@ implementing / reviewing ↘ decision_required | blocked → (resolve) ready | r
 
 | 当前状态 | 允许转换到 | 触发 |
 | --- | --- | --- |
-| `todo` | `ready` | 依赖全部 `qa_passed`；`sequential_specs` 时一次只放行一个 |
-| `ready` | `implementing`, `todo` | 派发 implementer；重新规划 |
+| `todo` | `ready` | 依赖全部 `qa_passed`；`sequential_specs` 时一次只放行一个；`pipeline` 见下 |
+| `ready` | `implementing`, `todo` | 派发 implementer；重新规划；`pipeline` 下依赖被退回（`spec_withdrawn`） |
 | `implementing` | `reviewing`, `ready`, `repairing`, `decision_required`, `blocked`, `todo` | implementer 完成；lease 过期或无 lease 被释放（回到派发前状态）；implementer 请求决策或受阻；重新规划 |
 | `reviewing` | `qa_passed`, `repairing`, `decision_required`, `blocked`, `todo` | QA `pass`；QA `repair` 且符合自动修复策略；QA `escalation`、超出修复次数或 reviewer 受阻；重新规划 |
 | `repairing` | `implementing`, `todo` | 派发修复轮；重新规划 |
@@ -48,6 +48,13 @@ implementing / reviewing ↘ decision_required | blocked → (resolve) ready | r
 | `blocked` | `ready`, `repairing`, `reviewing`, `todo` | 同上 |
 
 reviewer 的 lease 不改变 spec 状态（spec 在审查期间保持 `reviewing`）。
+
+`execution.pipeline` 的放行规则：
+
+- 同时最多一个 spec 占用写位（`ready` / `implementing` / `repairing`，或暂停在实现途中），在途 spec 最多两个；
+- 依赖须 `qa_passed`；依赖声明了 `release: implemented`、正处于 `reviewing` 且它自己的依赖全部 `qa_passed` 时，也可放行（未审查的实现最多叠一层）；
+- 审查总是按依赖顺序：依赖未 `qa_passed` 的 spec 不能派发 reviewer；
+- 依赖返修时，尚未开始的下游退回 `todo`；已开始的下游照常完成，并记录 `rechecks`，由其 reviewer 确认对返修后依赖的使用仍成立。
 
 ## 暂停与恢复
 
