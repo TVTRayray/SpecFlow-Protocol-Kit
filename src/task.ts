@@ -36,12 +36,14 @@ export interface Result {
   requested_transition?: string;
   verdict?: Verdict;
   category?: string;
+  // Planner only: the specs to register when the plan is submitted.
+  proposed_specs?: Array<{ id: string; title: string; depends_on?: string[]; paths?: string[]; domain?: string }>;
 }
 
 export function taskPrompt(task: Task): string {
   const inputs = task.inputs.map((input) => `.specflow/changes/${task.change_id}/${input}`).join("、");
   const readOnly = task.role === "subagent" ? "这是只读辅助任务，不得修改任何项目文件、创建 subagent 或推进状态。" : "";
-  return `你正在执行 SpecFlow 工作单。角色：${task.role}${task.subagent_role ? `（${task.subagent_role}）` : ""}。任务包：.specflow/changes/${task.change_id}/handoffs/${task.task_id}.yaml。输入：${inputs}。${task.context?.length ? `参考（只读，项目根相对路径）：${task.context.join("、")}。` : ""}允许修改：${task.allowed_paths.join("、") || "无"}。${readOnly}禁止创建 subagent。完成后创建 .specflow/changes/${task.change_id}/handoffs/${task.task_id}.result.yaml，字段：task_id: ${task.task_id}、lease_id: ${task.lease_id}、outcome（completed | blocked | needs_decision）、summary、evidence.changed_files、evidence.test_results（implementer completed 时两者必填）、unresolved_issues${task.role === "reviewer" ? "、verdict（pass | repair | escalation）、category（repair/escalation 时必填，取 QA 报告模板中的分类）" : ""}；reviewer 还必须填写 .specflow/changes/${task.change_id}/reviews/${task.task_id}.md。遇到需求歧义、架构/安全风险或权限外工作时写 needs_decision 并停止。`;
+  return `你正在执行 SpecFlow 工作单。角色：${task.role}${task.subagent_role ? `（${task.subagent_role}）` : ""}。任务包：.specflow/changes/${task.change_id}/handoffs/${task.task_id}.yaml。输入：${inputs}。${task.context?.length ? `参考（只读，项目根相对路径）：${task.context.join("、")}。` : ""}允许修改：${task.allowed_paths.join("、") || "无"}。${readOnly}禁止创建 subagent。完成后创建 .specflow/changes/${task.change_id}/handoffs/${task.task_id}.result.yaml，字段：task_id: ${task.task_id}、lease_id: ${task.lease_id}、outcome（completed | blocked | needs_decision）、summary、evidence.changed_files、evidence.test_results（implementer completed 时两者必填）、unresolved_issues${task.role === "planner" ? "、proposed_specs（completed 时必填：拆出的每个 spec 一项，字段 id（kebab-case，对应 specs/<id>.md）、title、depends_on（spec id 列表，不得成环），可选 paths（该 spec 的 implementer 写入范围 glob）、domain（归档合并的 System Spec domain，默认等于 id））" : ""}${task.role === "reviewer" ? "、verdict（pass | repair | escalation）、category（repair/escalation 时必填，取 QA 报告模板中的分类）" : ""}；reviewer 还必须填写 .specflow/changes/${task.change_id}/reviews/${task.task_id}.md。遇到需求歧义、架构/安全风险或权限外工作时写 needs_decision 并停止。`;
 }
 
 export function validateResult(task: Task, result: Result): void {

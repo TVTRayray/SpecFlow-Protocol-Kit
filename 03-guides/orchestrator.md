@@ -83,9 +83,10 @@ D=.specflow/changes/$C
 2. 导入：`$SF import-result $C <T> $D/handoffs/<T>.result.yaml`。runtime 自动校验 `task_id`/`lease_id`、**写入范围**（任务自派发以来改动的文件必须在 `allowed_paths`、`derived_paths` 或 `scope_exempt` 内）、reviewer 报告的 Verdict 与 result 一致，以及视觉变更的 Design Conformance。你只需补充判断 runtime 无法判断的内容：
    - reviewer 报告的 Findings 是否实质填写（不只是模板）；
    - 派生文件的内容是否合理（例如 lockfile 是否引入新包），以项目长期授权为准。
+   - planner 结果：runtime 按 `proposed_specs` 登记 spec（校验 id、依赖存在且无环）后才提交计划；你核对它与 `specs/` 下的文件、proposal 的拆分一致。
 3. 导入被拒时按原因处理，保留终端：
    - 列出越界文件：不合理的改动 → `hc send <t>` 让 worker 恢复它们；合理但遗漏的范围 → 问人是否 `add-path`（有运行中的任务也可以加，会同时扩大该任务），批准后重新导入。不要自己 `git checkout` 恢复 worker 的改动。
-   - 其他缺失（报告未填、Verdict 不一致等）→ `hc send <t>` 让同一 worker 按拒绝原因补全。
+   - 其他缺失（报告未填、Verdict 不一致、planner 缺少或写错 `proposed_specs` 等）→ `hc send <t>` 让同一 worker 按拒绝原因补全。
 4. **仅在导入成功后**清理：`hc kill <t> && hc rm <t>`（与导入用 `&&` 串联）。导入输出 `auto-dispatch ... failed` 只是下一个 spec 未派发，导入本身已成功，照常清理后按 §4 派发。
 5. 按新状态继续主循环；每个 spec 到达 `qa_passed`、`repair`、`decision_required` 时给人一行里程碑消息。
 

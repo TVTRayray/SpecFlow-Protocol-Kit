@@ -61,19 +61,91 @@ export async function commandNew(changeId: string, prds: string[], labels: strin
 }
 
 export async function commandAddSpec(changeId: string, specId: string, title: string, dependencies: string[], paths: string[], domain?: string): Promise<void> {
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(specId)) fail("spec-id must be lowercase kebab-case.");
-  if (domain !== undefined && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(domain)) fail("--domain must be a lowercase kebab-case System Spec domain.");
+  if (!KEBAB.test(specId)) fail("spec-id must be lowercase kebab-case.");
+  if (domain !== undefined && !KEBAB.test(domain)) fail("--domain must be a lowercase kebab-case System Spec domain.");
   const change = await readChange(changeId);
   if (change.phase !== "planning") fail(`Specs can only be added while planning (currently ${change.phase}).`);
-  if (change.specs.some((spec) => spec.id === specId)) fail(`Spec ${specId} already exists.`);
-  for (const dependency of dependencies) getSpec(change, dependency);
-  const specPath = join(changeDir(changeId), "specs", `${specId}.md`);
-  const specTemplate = await readFile(join(templatesDir, "spec.template.md"), "utf8");
-  await writeFile(specPath, specTemplate.replaceAll("<domain>", domain ?? specId).replaceAll("<change-id>", changeId).replaceAll("<spec-id>", specId));
-  change.specs.push({ id: specId, title, state: "todo", depends_on: dependencies, ...(paths.length ? { paths } : {}), ...(domain && domain !== specId ? { domain } : {}), qa_attempts: 0, qa_report: null });
-  record(change, "spec_added", `${specId}${dependencies.length ? ` depends_on:${dependencies.join(",")}` : ""}${paths.length ? ` paths:${paths.join(",")}` : ""}${domain && domain !== specId ? ` domain:${domain}` : ""}`);
+  const { kept } = await registerSpecs(change, [{ id: specId, title, depends_on: dependencies, paths, ...(domain !== undefined ? { domain } : {}) }]);
   await saveChange(change);
-  console.log(`Added spec ${specId} to ${changeId}.`);
+  console.log(`Added spec ${specId} to ${changeId}${kept.length ? `; kept the existing specs/${specId}.md` : ""}.`);
+}
+
+// A spec as a planner proposes it (result.yaml proposed_specs) or add-spec registers it.
+export interface SpecProposal {
+  id: string;
+  title: string;
+  depends_on?: string[];
+  paths?: string[];
+  domain?: string;
+}
+
+const KEBAB = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+function sameList(left: string[] = [], right: string[] = []): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+// Registers new specs in the given order after validating the whole batch, so a bad entry changes nothing:
+// ids and domains are kebab-case, ids are unique, every dependency names a registered or proposed spec, and the
+// dependencies form no cycle. A Delta Spec file the planner already wrote is kept; only a missing one gets the
+// template. With allowRegistered, an entry identical to a registered spec is accepted unchanged (a replanning
+// planner may list the whole plan); a differing one is refused, since registered specs are changed by a human.
+export async function registerSpecs(change: Change, proposals: unknown, allowRegistered = false): Promise<{ added: string[]; kept: string[]; unchanged: string[] }> {
+  if (!Array.isArray(proposals)) fail("Specs must be a list of { id, title, depends_on?, paths?, domain? }.");
+  const strings = (value: unknown, field: string, specId: string): string[] => {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || !item)) fail(`Spec ${specId}: ${field} must be a list of nonempty strings.`);
+    return value as string[];
+  };
+  const batch: Array<Required<Omit<SpecProposal, "domain">> & { domain?: string }> = [];
+  const unchanged: string[] = [];
+  for (const [index, raw] of proposals.entries()) {
+    const entry = (raw ?? {}) as Record<string, unknown>;
+    const id = typeof entry.id === "string" ? entry.id : "";
+    if (!KEBAB.test(id)) fail(`Spec #${index + 1}: id ${JSON.stringify(entry.id ?? null)} must be lowercase kebab-case.`);
+    const title = typeof entry.title === "string" ? entry.title.trim() : "";
+    if (!title) fail(`Spec ${id}: title is required.`);
+    if (entry.domain !== undefined && entry.domain !== null && (typeof entry.domain !== "string" || !KEBAB.test(entry.domain))) fail(`Spec ${id}: domain must be a lowercase kebab-case System Spec domain.`);
+    const domain = typeof entry.domain === "string" && entry.domain !== id ? entry.domain : undefined;
+    const spec = { id, title, depends_on: strings(entry.depends_on, "depends_on", id), paths: strings(entry.paths, "paths", id), ...(domain ? { domain } : {}) };
+    if (batch.some((item) => item.id === id) || unchanged.includes(id)) fail(`Spec ${id} is listed twice.`);
+    const registered = change.specs.find((item) => item.id === id);
+    if (registered) {
+      const same = sameList(registered.depends_on, spec.depends_on) && sameList(registered.paths, spec.paths) && registered.domain === spec.domain;
+      if (!allowRegistered) fail(`Spec ${id} already exists.`);
+      if (!same) fail(`Spec ${id} is already registered with different depends_on, paths or domain; a human changes registered specs.`);
+      unchanged.push(id);
+      continue;
+    }
+    batch.push(spec);
+  }
+  const known = new Set([...change.specs.map((spec) => spec.id), ...batch.map((spec) => spec.id)]);
+  for (const spec of batch) {
+    for (const dependency of spec.depends_on) {
+      if (dependency === spec.id) fail(`Spec ${spec.id} depends on itself.`);
+      if (!known.has(dependency)) fail(`Spec ${spec.id} depends on unknown spec ${dependency}.`);
+    }
+  }
+  // Registered specs only depend on registered specs, so a cycle can only run through the new ones.
+  const dependsOn = new Map(batch.map((spec) => [spec.id, spec.depends_on]));
+  const done = new Set<string>();
+  const visit = (id: string, path: string[]): void => {
+    if (done.has(id) || !dependsOn.has(id)) return;
+    if (path.includes(id)) fail(`Spec dependencies form a cycle: ${[...path.slice(path.indexOf(id)), id].join(" -> ")}.`);
+    for (const dependency of dependsOn.get(id)!) visit(dependency, [...path, id]);
+    done.add(id);
+  };
+  for (const spec of batch) visit(spec.id, []);
+  const specTemplate = await readFile(join(templatesDir, "spec.template.md"), "utf8");
+  const kept: string[] = [];
+  for (const spec of batch) {
+    const specPath = join(changeDir(change.change_id), "specs", `${spec.id}.md`);
+    if (await exists(specPath)) kept.push(spec.id);
+    else await writeFile(specPath, specTemplate.replaceAll("<domain>", spec.domain ?? spec.id).replaceAll("<change-id>", change.change_id).replaceAll("<spec-id>", spec.id));
+    change.specs.push({ id: spec.id, title: spec.title, state: "todo", depends_on: spec.depends_on, ...(spec.paths.length ? { paths: spec.paths } : {}), ...(spec.domain ? { domain: spec.domain } : {}), qa_attempts: 0, qa_report: null });
+    record(change, "spec_added", `${spec.id}${spec.depends_on.length ? ` depends_on:${spec.depends_on.join(",")}` : ""}${spec.paths.length ? ` paths:${spec.paths.join(",")}` : ""}${spec.domain ? ` domain:${spec.domain}` : ""}${kept.includes(spec.id) ? " kept_existing_file" : ""}`);
+  }
+  return { added: batch.map((spec) => spec.id), kept, unchanged };
 }
 
 // Points a spec's Delta Spec at another System Spec domain. Domains only matter at archive, so this is allowed
@@ -143,7 +215,7 @@ export async function commandApprove(changeId: string): Promise<void> {
   const config = await readConfig();
   const change = await readChange(changeId);
   if (change.phase !== "awaiting_plan_approval") fail(`Cannot approve change in phase ${change.phase}. Planner must first submit a plan for approval.`);
-  if (!change.specs.length) fail("Cannot approve a plan without specs. Add specs to state.yaml first.");
+  if (!change.specs.length) fail(`Cannot approve a plan without specs. Return it to planning (specflow resolve ${changeId} planning --reason "..."), register specs with add-spec, then submit-plan.`);
   setPhase(change, "executing");
   record(change, "plan_approved");
   promoteReadySpecs(change, config.execution?.sequential_specs ?? true);
@@ -164,7 +236,9 @@ export async function commandResolve(changeId: string, target: string, reason: s
   } else if (!change.hold) {
     const held = heldSpecs(change);
     if (held.length > 1) fail(`Several specs wait on a decision (${held.map((item) => item.id).join(", ")}); pass --spec <spec-id>.`);
-    spec = held[0] ?? fail(`Nothing to resolve: ${changeId} has no change or spec waiting on a decision.`);
+    // A submitted plan is itself waiting on the human, who may send it back to planning instead of approving it.
+    const rejectsPlan = target === "planning" && change.phase === "awaiting_plan_approval";
+    spec = held[0] ?? (rejectsPlan ? undefined : fail(`Nothing to resolve: ${changeId} has no change or spec waiting on a decision.${change.phase === "awaiting_plan_approval" ? " To send the plan back, resolve it to planning." : ""}`));
   }
   // A spec left implementing without a lease has no worker; give it back before applying the decision.
   for (const item of change.specs) {

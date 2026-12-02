@@ -46,7 +46,9 @@ export function nextActions(source: Change, config: Config, alive = new Set<stri
       else actions.push({ kind: "operator", detail: "Check the planning artifacts, then submit the plan for human approval.", command: `specflow submit-plan ${c}` });
       break;
     case "awaiting_plan_approval":
-      actions.push({ kind: "human", detail: "Plan is waiting for human approval.", command: `specflow approve ${c}` });
+      // Older runtimes let a planner submit a plan without registering specs; it can only go back to planning.
+      if (!change.specs.length) actions.push({ kind: "human", detail: "Plan was submitted without specs and cannot be approved. A human returns it to planning; then register the planner's specs with add-spec (existing spec files are kept) and submit-plan.", command: `specflow resolve ${c} planning --reason "<plan has no registered specs>"` });
+      else actions.push({ kind: "human", detail: "Plan is waiting for human approval (or a human sends it back with resolve planning).", command: `specflow approve ${c}` });
       break;
     case "awaiting_archive_approval":
       actions.push({ kind: "operator", detail: "All specs passed QA: run the full checks, record real results in test_report.md, then validate.", command: `specflow validate ${c}` });

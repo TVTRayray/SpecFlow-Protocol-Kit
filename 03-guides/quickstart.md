@@ -41,7 +41,17 @@ node /path/to/specflow-protocol-kit/dist/cli.js new add-team-permissions --prd d
 
 PRD 必须是项目内已存在的文件，runtime 记录其项目根相对路径，并作为只读参考交给 planner。格式不强制，推荐按 [`prd.template.md`](../02-project-template/prd.template.md) 写齐目标、范围与非目标、需求与验收、约束、未决问题五项；涉及界面时可附低保真草图（可选）。
 
-Planner 创建或完善 proposal、Delta Specs、tasks，以及必要时的 design。然后由 runtime/operator 登记 Planner 拆出的 spec 并提交计划：
+Planner 创建或完善 proposal、Delta Specs、tasks，以及必要时的 design，并在 `result.yaml` 的 `proposed_specs` 中列出拆出的 spec：
+
+```yaml
+proposed_specs:
+  - { id: roles, title: 角色与权限模型, depends_on: [] }
+  - { id: member-ui, title: 成员管理界面, depends_on: [roles], paths: ["web/**", "e2e/**"] }
+```
+
+导入 planner 结果（`import-result`）时 runtime 按 `proposed_specs` 登记 spec 并提交计划。整批先校验：id 为 kebab-case 且不重复、`depends_on` 指向已登记或同批的 spec、依赖无环；不合法时拒绝导入并给出原因。导入后仍没有任何 spec 时也拒绝导入，change 留在 `planning`。planner 已写好的 `specs/<id>.md` 不会被覆盖。
+
+不经 planner 结果、手动规划时，由 operator 登记 spec 再提交（`add-spec` 同样保留已存在的 spec 文件，只在缺失时写模板）：
 
 ```bash
 node /path/to/specflow-protocol-kit/dist/cli.js add-spec add-team-permissions roles "角色与权限模型"
@@ -49,7 +59,7 @@ node /path/to/specflow-protocol-kit/dist/cli.js add-spec add-team-permissions me
 node /path/to/specflow-protocol-kit/dist/cli.js submit-plan add-team-permissions
 ```
 
-状态此时变为 `awaiting_plan_approval`。
+状态此时变为 `awaiting_plan_approval`。人不同意计划时用 `resolve add-team-permissions planning --reason "..."` 退回 `planning`，补充或修改后重新提交。
 
 用户只需审阅摘要并批准：
 

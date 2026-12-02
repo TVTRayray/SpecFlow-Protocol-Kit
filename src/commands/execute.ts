@@ -6,6 +6,7 @@ import { ADAPTERS, implementerPaths, readConfig, resolveRoute } from "../config.
 import { describeRuntime, hcCommand, launchHcWorker } from "../hc.js";
 import { ensureNoActiveLease, settleLeases } from "../leases.js";
 import { assertTaskScope, scopeBaseline } from "../scope.js";
+import { registerSpecs } from "./plan.js";
 import { changeDir, flowDir, readChange, saveChange } from "../store.js";
 import { type Result, type Task, taskPrompt, validateResult } from "../task.js";
 import { exists, fail, id, readYaml, templatesDir, writeYaml } from "../util.js";
@@ -233,7 +234,16 @@ export async function commandImportResult(changeId: string, taskId: string, resu
       if (!allowed || spec.qa_attempts >= (repair?.max_attempts ?? 0)) holdSpec(change, spec, "decision_required", "repairing", allowed ? "repeated_failure" : category);
       else { spec.qa_attempts += 1; moveSpec(spec, "repairing"); record(change, "repair_dispatched", `${spec.id}:attempt-${spec.qa_attempts}`); }
     } else holdSpec(change, spec, "decision_required", "reviewing", result.category ?? "review_escalation");
-  } else { setPhase(change, "awaiting_plan_approval"); record(change, "plan_submitted"); }
+  } else {
+    // A completed planner registers the specs it proposes, and submits the plan only if it then has specs.
+    if (result.proposed_specs !== undefined) {
+      try { await registerSpecs(change, result.proposed_specs, true); }
+      catch (error) { fail(`Planner proposed_specs rejected: ${error instanceof Error ? error.message : String(error)}`); }
+    }
+    if (!change.specs.length) fail("Planner result registers no specs: list them in proposed_specs (id, title, depends_on, optional paths/domain), or register them with add-spec, then import again.");
+    setPhase(change, "awaiting_plan_approval");
+    record(change, "plan_submitted", `planner:${taskId}`);
+  }
   const canonicalResult = join(changeDir(changeId), "handoffs", `${taskId}.result.yaml`);
   if (resolve(resultPath) !== resolve(canonicalResult)) await cp(resolve(resultPath), canonicalResult);
   leaseIndex = change.leases.findIndex((lease) => lease.id === task.lease_id);

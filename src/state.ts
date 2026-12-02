@@ -57,7 +57,7 @@ export interface Change {
 
 export const PHASE_TRANSITIONS: Record<Phase, Phase[]> = {
   planning: ["awaiting_plan_approval", "cancelled"],
-  awaiting_plan_approval: ["executing"],
+  awaiting_plan_approval: ["executing", "planning"],
   executing: ["awaiting_archive_approval", "planning", "cancelled"],
   awaiting_archive_approval: ["executing", "archived"],
   archived: [],

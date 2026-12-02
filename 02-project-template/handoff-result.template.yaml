@@ -7,3 +7,6 @@ evidence:
   test_results: []
 unresolved_issues: []
 requested_transition: reviewing
+# planner only: one entry per spec in specs/<id>.md; registered when the result is imported.
+# proposed_specs:
+#   - { id: <spec-id>, title: <title>, depends_on: [], paths: [], domain: <system-spec-domain> }

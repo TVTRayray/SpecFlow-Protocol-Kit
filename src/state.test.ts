@@ -38,6 +38,13 @@ test("illegal transitions are refused", () => {
   assert.throws(() => setPhase(change([], "archived"), "executing"), /Illegal phase transition archived -> executing/);
 });
 
+test("a plan awaiting approval can return to planning but not be cancelled", () => {
+  const subject = change([], "awaiting_plan_approval");
+  assert.throws(() => setPhase(subject, "cancelled"), /Illegal phase transition awaiting_plan_approval -> cancelled/);
+  setPhase(subject, "planning");
+  assert.equal(subject.phase, "planning");
+});
+
 test("holds belong to their spec and record where to resume", () => {
   const subject = change([["a", "reviewing"], ["b", "implementing"]]);
   holdSpec(subject, subject.specs[0]!, "decision_required", "reviewing", "security_risk");

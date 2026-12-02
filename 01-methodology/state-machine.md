@@ -10,14 +10,14 @@ runtime 的转换表在 `src/state.ts`，每次状态变化都经它校验；下
 
 ```text
 planning → awaiting_plan_approval → executing ⇄ awaiting_archive_approval → archived
-    ↑                                   │
+    ↑               │                   │
     └──────── resolve planning ─────────┘        planning / executing ↘ cancelled
 ```
 
 | 当前 phase | 允许转换到 | 触发 |
 | --- | --- | --- |
-| `planning` | `awaiting_plan_approval`, `cancelled` | `submit-plan` 或 planner 完成；人工取消（`resolve cancelled`） |
-| `awaiting_plan_approval` | `executing` | 人工 `approve` |
+| `planning` | `awaiting_plan_approval`, `cancelled` | `submit-plan` 或导入 planner 的 `completed` 结果（两者都要求已登记至少一个 spec）；人工取消（`resolve cancelled`） |
+| `awaiting_plan_approval` | `executing`, `planning` | 人工 `approve`；人工退回计划（`resolve planning`） |
 | `executing` | `awaiting_archive_approval`, `planning`, `cancelled` | 全部 spec `qa_passed`；人工决定重新规划或取消 |
 | `awaiting_archive_approval` | `executing`, `archived` | 人工 `reopen-qa`；人工 `archive` |
 | `archived` | — | 终态 |
@@ -65,10 +65,25 @@ spec 进入 `decision_required` / `blocked` 时记录 `resume_state`：
 | --- | --- |
 | `previous` | spec 回到 `resume_state`；change 级 hold 直接解除 |
 | `ready` / `repairing` / `reviewing` | spec 按人的决定重新实现 / 带着 QA 发现修复 / 重新审查 |
-| `planning` | 所有未通过 QA 的 spec 回到 `todo`，change 回到 `planning`；需无运行中的任务 |
+| `planning` | 所有未通过 QA 的 spec 回到 `todo`，change 回到 `planning`；需无运行中的任务。在 `awaiting_plan_approval` 时即使没有等待决策的对象也可用，表示人退回计划 |
 | `cancelled` | change 取消；需无运行中的任务 |
 
 只有一个对象在等待决策时可省略 `--spec`；多个 spec 同时等待时必须指明。
+
+## 计划提交与 spec 登记
+
+spec 只能在 `planning` 阶段登记，两条路径都不会覆盖 planner 已写好的 `specs/<id>.md`（文件不存在时才写模板）：
+
+- `add-spec <change> <spec-id> <title> [--depends-on ...] [--path ...] [--domain ...]`：依赖必须已登记。
+- 导入 planner 的 `completed` 结果：runtime 按 `result.yaml` 的 `proposed_specs`（每项 `id`、`title`、`depends_on`，可选 `paths`、`domain`）按顺序登记。整批先校验——id/domain 为 kebab-case、id 不重复、`depends_on` 指向已登记或同批的 spec、依赖无环——任一项不合法则拒绝导入并说明原因，状态不变（lease 保留，worker 修正后重新导入）。与已登记 spec 完全相同的项视为不变（重新规划时可列出完整计划），依赖/范围/domain 不同则拒绝，由人修改。
+
+导入后 change 仍没有任何 spec 时拒绝导入，不会进入 `awaiting_plan_approval`。旧版 runtime 可能留下"`awaiting_plan_approval` 但 specs 为空"的 change，恢复方式：
+
+```bash
+specflow resolve <change> planning --reason "plan has no registered specs"
+specflow add-spec <change> <spec-id> "<title>" [--depends-on <id>]   # 按 planner 的拆分逐个登记，已有 spec 文件保留
+specflow submit-plan <change>
+```
 
 ## 默认升级策略
 
