@@ -69,6 +69,26 @@ proposal → delta specs → design / tasks → implementation → QA → archiv
 - 发生中断时，lease 到期后才可重新派发，并保留旧交接记录；runtime 必须恢复 lease 创建前的 spec/change 状态，拒绝过期 lease 的迟到结果。可观察的 worker（hc）仍存活时 lease 续期，不按时间回收。
 - **写入范围由 runtime 校验**：派发时记录 git 基线（HEAD 与当时已有改动的内容哈希）；导入结果时，任务自派发以来改动的每个文件都必须落在其 `allowed_paths`、change 目录、`execution.derived_paths`（与范围内源文件同时变化的派生文件）或 `execution.scope_exempt` 中，或属于同一工作区里另一个有效任务的范围，否则拒绝导入。派发前已存在的改动不计入。人批准的 `add-path` 同时扩大正在运行的任务。非 git 工作区记录 `scope_unchecked`。
 
+- **派发两段式**：lease 先落盘（`launching`），再启动 worker，最后确认。任何时刻中断都不会出现没有 lease 的 worker。
+- **System Spec 基线**：`new` 把各 requirement 的哈希记入 `spec-base.yaml`。归档时，MODIFIED / REMOVED 指向的 requirement 若已被其他 change 改写则拒绝；由 planner 或人按现有文本对齐 delta 后，运行 `rebase-specs <change> --reason "..." --confirm`（人授权）。没有该文件的旧 change 不检查。
+- **归档可续做**：先写 `archive-journal.yaml` 再合并；中断后重新运行 `archive` 完成同一结果，期间 System Spec 被他人修改则停止。
+
+- **固定提交审查**（`execution.pipeline`）：implementer 结果导入后先由 `specflow commit` 只提交该任务被接受的文件，reviewer 在独立 worktree 中审查这个提交；导入 reviewer 结果时该 worktree 不得有未被忽略的改动。
+
+### 锁与租约
+
+三种机制各管一件事，不互相替代：
+
+| 机制 | 保护对象 | 持有时长 | 归属 |
+| --- | --- | --- | --- |
+| change 锁 | 一个 change 的 `state.yaml` 与任务包 | 一条命令 | 同一台机器的进程 |
+| 项目锁 | System Specs、项目索引、活跃 change 上限 | 一条命令中的临界区 | 同一台机器的进程 |
+| lease | 一个任务的执行权 | 分钟到小时 | worker（可在任意主机） |
+
+获取顺序固定为 change → 项目，持有项目锁时不得再取 change 锁。锁主记为 `主机名:boot id:pid`：只有本机能判断本机进程是否已消失，其他主机的锁从不自动打破。
+
+跨主机边界：**每个项目只有一台控制主机写 `.specflow/`**，其他端通过它（例如 ssh 运行 `specflow`）操作；远程 worker 只凭任务包工作并交回结果文件，由 lease id 防止迟到结果。这样不需要分布式锁。不支持两台主机直接共同写同一份 `.specflow/`（网络盘或 git 双写）。
+
 ### 无自动 runtime 的手动模式
 
 手动模式不是允许任意编辑状态。用户指定一名 `operator_runtime`（通常是人）代行 runtime：它使用检查清单验证前置工件和 result report，记录 history，随后才更新 state/lease。普通 Planner、Implementer、Reviewer 仍不得编辑状态。手动模式的交接包必须保存为 `handoffs/<task-id>.yaml`，结果保存为 `handoffs/<task-id>.result.yaml`；QA 工件保存为 `reviews/<task-id>.md`。

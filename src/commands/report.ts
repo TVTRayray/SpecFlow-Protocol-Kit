@@ -4,7 +4,7 @@ import { describeChange, specDomain } from "../state.js";
 import { archiveArtifactErrors, planArchive } from "./archive.js";
 import { readConfig } from "../config.js";
 import { describeRuntime } from "../hc.js";
-import { liveOverdueLeases } from "../leases.js";
+import { leaseExpiry, leaseOverdue, observeWorkers } from "../leases.js";
 import { formatActions, nextActions, relativeTime } from "../next.js";
 import { changeDir, changeIds, flowDir, readChange } from "../store.js";
 import { type Task } from "../task.js";
@@ -26,7 +26,7 @@ export async function commandNext(changeId: string | undefined, json: boolean): 
   const ids = await changeIds(changeId);
   const results = await Promise.all(ids.map(async (id) => {
     const source = await readChange(id);
-    const { change, actions } = nextActions(source, config, await liveOverdueLeases(source));
+    const { change, actions } = nextActions(source, config, await observeWorkers(source));
     return { change_id: change.change_id, phase: change.phase, ...(change.hold ? { hold: change.hold } : {}), status: describeChange(change), actions };
   }));
   if (json) return console.log(JSON.stringify(changeId ? results[0] : results, null, 2));
@@ -41,8 +41,8 @@ export async function commandBrief(changeId: string | undefined, eventCount: num
   const sections: string[] = [];
   for (const id of ids) {
     const source = await readChange(id);
-    const alive = await liveOverdueLeases(source);
-    const { change, expired, actions } = nextActions(source, config, alive);
+    const workers = await observeWorkers(source);
+    const { change, expired, actions } = nextActions(source, config, workers);
     const lines = [`# ${change.change_id}  phase: ${describeChange(change)}  updated ${relativeTime(source.updated_at)}${change.labels?.length ? `  labels: ${change.labels.join(", ")}` : ""}`];
     const passed = change.specs.filter((spec) => spec.state === "qa_passed").length;
     lines.push("", `Specs (${passed}/${change.specs.length} qa_passed)`);
@@ -56,8 +56,11 @@ export async function commandBrief(changeId: string | undefined, eventCount: num
     for (const lease of source.leases) {
       const handoff = join(changeDir(id), "handoffs", `${lease.task_id}.yaml`);
       const runtime = (await exists(handoff)) ? (await readYaml<Task>(handoff)).runtime : undefined;
-      const status = alive.has(lease.id) ? `overdue ${relativeTime(lease.expires_at)}, worker alive (renewed on next write)`
-        : expired.some((item) => item.id === lease.id) || Date.parse(lease.expires_at) <= Date.now() ? `EXPIRED ${relativeTime(lease.expires_at)}` : `expires ${relativeTime(lease.expires_at)}`;
+      const state = workers.get(lease.id) ?? "none";
+      const when = relativeTime(new Date(leaseExpiry(lease)).toISOString());
+      const status = (expired.some((item) => item.id === lease.id) ? `EXPIRED ${when}`
+        : leaseOverdue(lease) ? (state === "unknown" ? `overdue ${when}, worker unknown (kept)` : `overdue ${when}, worker alive (renewed on next write)`)
+        : `expires ${when}`) + (["none", "working"].includes(state) ? "" : `  [${lease.launching ? "launch unconfirmed" : state}]`);
       lines.push(`  ${lease.task_id}  ${lease.role}${lease.spec_id ? `:${lease.spec_id}` : ""}  ${status}${runtime ? `  ${describeRuntime(runtime)}` : ""}`);
     }
     const recent = eventCount > 0 ? source.history.slice(-eventCount) : [];

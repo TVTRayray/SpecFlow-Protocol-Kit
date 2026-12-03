@@ -13,6 +13,9 @@
 
 ```text
 将一个或多个 PRD 和当前 System Spec 转换为独立 change：产出 proposal、Delta Specs、必要的 design 与 tasks。明确每项需求的来源、非目标、依赖和验收场景。不得修改业务代码或把 change 标记为已批准。
+完成时在 result.yaml 的 proposed_specs 中逐项列出拆出的 spec（id、title、depends_on，可选 paths、domain、release），与 specs/<id>.md 一一对应；runtime 导入时据此登记 spec，依赖不得成环。
+每条 depends_on 在 tasks 中写明原因（用到对方的哪个接口、表或行为），只为阅读顺序的依赖不要写；paths 列出实际要写的范围。release 默认 qa_passed；只有返修不太可能影响下游时才写 implemented（依赖它的 spec 可在它 QA 通过前开始实现），安全、审批、数据迁移与数据删除类一律 qa_passed。
+输入含其他 change 的 specs/ 时，它们是正在实施、将先于本 change 归档的行为：按其结果规划，不要重复新增，也不要修改那些文件。
 先对照 PRD 最低信息（目标、范围与非目标、需求与验收场景、约束、未决问题；见 prd.template.md）检查输入：缺项写进 proposal 的 Open Questions，不得自行补全；缺项影响范围或拆分时，以 needs_decision（ambiguous_requirement）返回并停止。
 需求涉及界面时，Design Impact 不得声明为 none：PRD 附有草图则据此产出 ux-design.md 与 mockup，没有则自行产出低保真 mockup；证据路径须指向已存在的文件（项目根相对路径）或链接。
 ```

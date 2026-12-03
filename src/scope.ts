@@ -1,10 +1,10 @@
-import { stat } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { type Change, record } from "./state.js";
 import { type Config } from "./config.js";
-import { changeDir } from "./store.js";
+import { changeDir, readAllChanges } from "./store.js";
 import { type Task } from "./task.js";
-import { execFile, exists, fail, readYaml } from "./util.js";
+import { execFile, fail, readYaml, writeYaml } from "./util.js";
 
 // What the worktree looked like when the task was dispatched, so import can tell which files the task changed.
 // Paths are relative to the git top level; `dirty` maps every file that already differed from `base` to its
@@ -93,8 +93,8 @@ export async function scopeBaseline(project: string): Promise<ScopeBaseline | un
   return { base, prefix: relative(top, project), dirty: await worktreeBlobs(dirty.filter(Boolean), top) };
 }
 
-// Project-relative paths whose content differs from what they held at dispatch time.
-export async function changedSinceBaseline(baseline: ScopeBaseline, project: string): Promise<string[]> {
+// Project-relative paths whose content differs from what they held at dispatch time, with their current blob hash.
+export async function changedSinceBaseline(baseline: ScopeBaseline, project: string): Promise<Map<string, string | null>> {
   const top = (await git(["rev-parse", "--show-toplevel"], project)).trim();
   const candidates = [...new Set([
     ...nulList(await git(["diff", "--name-only", "-z", "--no-renames", baseline.base], top)),
@@ -103,16 +103,16 @@ export async function changedSinceBaseline(baseline: ScopeBaseline, project: str
   ])];
   const current = await worktreeBlobs(candidates, top);
   const before = await treeBlobs(baseline.base, candidates.filter((path) => !(path in baseline.dirty)), top);
-  return candidates
+  return new Map(candidates
     .filter((path) => (path in baseline.dirty ? baseline.dirty[path] : before[path] ?? null) !== current[path])
-    .map((path) => relative(project, join(top, path)))
-    .sort();
+    .map((path) => [relative(project, join(top, path)), current[path] ?? null] as const)
+    .sort(([left], [right]) => left < right ? -1 : 1));
 }
 
 // Files a task may always touch: its change folder, the derived project index, its own result and the change lock.
 export function runtimeOwnedPaths(task: Task): string[] {
   const dir = `.specflow/changes/${task.change_id}`;
-  return [`${dir}/handoffs/${task.task_id}.result.yaml`, ".specflow/state.yaml", `.specflow/changes/.${task.change_id}.lock`];
+  return [`${dir}/handoffs/${task.task_id}.result.yaml`, ".specflow/state.yaml", ".specflow/.project.lock", `.specflow/changes/.${task.change_id}.lock`];
 }
 
 export interface ScopeReport {
@@ -147,12 +147,30 @@ export async function assertTaskScope(change: Change, task: Task, config: Config
     console.error(`specflow: warning: task ${task.task_id} has no git baseline; its writes were not checked against allowed_paths.`);
     return;
   }
-  const changed = await changedSinceBaseline(task.scope_baseline, process.cwd());
-  const concurrent: Task[] = [];
-  for (const lease of change.leases) {
-    const path = join(changeDir(change.change_id), "handoffs", `${lease.task_id}.yaml`);
-    if (lease.task_id !== task.task_id && await exists(path)) concurrent.push(await readYaml<Task>(path));
+  // A task in its own worktree answers for that worktree alone, where nothing but ignored build output may appear.
+  if (task.workspace) {
+    const touched = [...(await changedSinceBaseline(task.scope_baseline, task.workspace)).keys()].filter((path) => !anyGlob(config.execution?.scope_exempt ?? [], path));
+    if (touched.length) fail(`Task ${task.task_id} changed files in its review worktree ${task.workspace}:\n${touched.map((path) => `- ${path}`).join("\n")}\nRemove them (reports belong in ${task.control_root}); then import again.`);
+    return record(change, "scope_checked", `${task.task_id}: review worktree unchanged at ${task.commit}`);
   }
+  const files = await changedSinceBaseline(task.scope_baseline, process.cwd());
+  const handoffs = join(changeDir(change.change_id), "handoffs");
+  const concurrent: Task[] = [];
+  for (const active of [change, ...(await readAllChanges()).filter((item) => item.change_id !== change.change_id)]) {
+    const dir = join(changeDir(active.change_id), "handoffs");
+    for (const entry of (await readdir(dir).catch(() => [])).filter((name) => name.endsWith(".yaml") && !name.endsWith(".result.yaml"))) {
+      const other = await readYaml<Task>(join(dir, entry));
+      if (other.task_id === task.task_id || other.workspace) continue;
+      if (active.leases.some((lease) => lease.task_id === other.task_id)) concurrent.push(other);
+      // A task accepted while this one ran: its files are its own as long as they still hold what it left.
+      else if (other.imported && task.dispatched_at && other.imported.at >= task.dispatched_at) {
+        for (const [path, hash] of Object.entries(other.imported.files)) if (files.has(path) && files.get(path) === hash && !anyGlob(task.allowed_paths, path)) files.delete(path);
+      }
+    }
+    // The runtime itself writes the folders of the other changes while this task runs.
+    if (active !== change) for (const path of [...files.keys()]) if (path.startsWith(`.specflow/changes/${active.change_id}/`) || path.startsWith(`.specflow/changes/.${active.change_id}.lock`)) files.delete(path);
+  }
+  const changed = [...files.keys()];
   const report = checkScope(task, changed, config, concurrent);
   if (report.outside.length) {
     const widen = task.role === "implementer" && task.target_spec
@@ -160,6 +178,9 @@ export async function assertTaskScope(change: Change, task: Task, config: Config
       : "";
     fail(`Task ${task.task_id} changed files outside its allowed_paths:\n${report.outside.map((path) => `- ${path}`).join("\n")}\nRevert them${widen}; then import again.`);
   }
+  const own = changed.filter((path) => !report.concurrent.includes(path) && !report.exempt.includes(path) && !path.startsWith(".specflow/"));
+  task.imported = { at: new Date().toISOString(), files: Object.fromEntries(own.map((path) => [path, files.get(path) ?? null])) };
+  await writeYaml(join(handoffs, `${task.task_id}.yaml`), task);
   const notes = [report.derived.length ? `derived: ${report.derived.join(", ")}` : "", report.concurrent.length ? `other tasks: ${report.concurrent.join(", ")}` : "", report.exempt.length ? `exempt: ${report.exempt.join(", ")}` : ""].filter(Boolean);
   record(change, "scope_checked", `${task.task_id}: ${changed.length} changed file(s) in scope${notes.length ? `; ${notes.join("; ")}` : ""}`);
 }

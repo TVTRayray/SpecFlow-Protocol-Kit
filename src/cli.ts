@@ -3,11 +3,12 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type Role, type SubagentRole } from "./state.js";
-import { commandArchive } from "./commands/archive.js";
-import { commandApproveAgent, commandDispatch, commandDispatchSubagent, commandImportResult, commandMonitor, commandPrompt, commandReopenQa } from "./commands/execute.js";
+import { commandArchive, commandRebaseSpecs } from "./commands/archive.js";
+import { commandApproveAgent, commandCommit, commandContinue, commandDispatch, commandDispatchSubagent, commandImportResult, commandMonitor, commandPrompt, commandReopenQa } from "./commands/execute.js";
 import { commandAddPath, commandAddSpec, commandApprove, commandInit, commandNew, commandResolve, commandSetDomain, commandSubmitPlan } from "./commands/plan.js";
+import { commandReconcile } from "./commands/reconcile.js";
 import { commandBrief, commandNext, commandStatus, commandValidate } from "./commands/report.js";
-import { withChangeLock } from "./store.js";
+import { withChangeLock, withProjectLock } from "./store.js";
 import { exists, fail, runtimeRoot } from "./util.js";
 
 function usage(): string {
@@ -17,7 +18,8 @@ Usage:
   specflow version
   specflow init [path]
   specflow new <change-id> [--prd <path> ...] [--label <label> ...]
-  specflow add-spec <change-id> <spec-id> <title> [--depends-on <spec-id> ...] [--path <glob> ...] [--domain <system-spec-domain>]
+  specflow add-spec <change-id> <spec-id> <title> [--depends-on <spec-id> ...] [--path <glob> ...] [--domain <system-spec-domain>] [--release <qa_passed|implemented>]
+  specflow rebase-specs <change-id> --reason <text> --confirm
   specflow set-domain <change-id> <spec-id> <system-spec-domain>
   specflow add-path <change-id> <spec-id> --path <glob> [--path <glob> ...] --reason <text> --confirm
   specflow submit-plan <change-id>
@@ -34,11 +36,14 @@ Usage:
   specflow approve-agent <change-id> <task-id> [--key <key>] --confirm
   specflow prompt <change-id> <task-id>
   specflow import-result <change-id> <task-id> <result.yaml>
+  specflow commit <change-id> [--task <task-id>] -m <message>
+  specflow continue <change-id> <task-id>
+  specflow reconcile [change-id]
   specflow archive <change-id>`;
 }
 
 // Commands that read-modify-write a change hold its lock; read-only commands (status, brief, next, prompt) do not.
-const MUTATING = new Set(["add-spec", "set-domain", "add-path", "submit-plan", "approve", "resolve", "reopen-qa", "dispatch", "dispatch-subagent", "monitor", "approve-agent", "import-result", "archive"]);
+const MUTATING = new Set(["add-spec", "set-domain", "rebase-specs", "add-path", "submit-plan", "approve", "resolve", "reopen-qa", "dispatch", "dispatch-subagent", "approve-agent", "import-result", "commit", "continue", "archive"]);
 
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
@@ -59,14 +64,15 @@ async function route(command: string | undefined, args: string[]): Promise<void>
     if (!changeId) fail("new requires <change-id>.");
     const prds = rest.flatMap((value, index) => value === "--prd" ? [rest[index + 1]] : []).filter(Boolean);
     const labels = rest.flatMap((value, index) => value === "--label" ? [rest[index + 1]] : []).filter((value): value is string => Boolean(value));
-    return commandNew(changeId, prds, labels);
+    return withProjectLock(() => commandNew(changeId, prds, labels));
   }
   if (command === "add-spec") {
     const [changeId, specId, title, ...rest] = args;
     const dependencies = rest.flatMap((value, index) => value === "--depends-on" ? [rest[index + 1]] : []).filter((value): value is string => Boolean(value));
     const paths = rest.flatMap((value, index) => value === "--path" ? [rest[index + 1]] : []).filter((value): value is string => Boolean(value));
     const domainAt = rest.indexOf("--domain");
-    return commandAddSpec(changeId ?? fail("add-spec requires <change-id>."), specId ?? fail("add-spec requires <spec-id>."), title ?? fail("add-spec requires <title>."), dependencies, paths, domainAt >= 0 ? rest[domainAt + 1] ?? "" : undefined);
+    const releaseAt = rest.indexOf("--release");
+    return commandAddSpec(changeId ?? fail("add-spec requires <change-id>."), specId ?? fail("add-spec requires <spec-id>."), title ?? fail("add-spec requires <title>."), dependencies, paths, domainAt >= 0 ? rest[domainAt + 1] ?? "" : undefined, releaseAt >= 0 ? rest[releaseAt + 1] ?? "" : undefined);
   }
   if (command === "set-domain") {
     const [changeId, specId, domain] = args;
@@ -91,8 +97,12 @@ async function route(command: string | undefined, args: string[]): Promise<void>
     const changeId = args.find((value, index) => !value.startsWith("--") && (eventsAt < 0 || index !== eventsAt + 1));
     return commandBrief(changeId, count);
   }
+  if (command === "rebase-specs") {
+    const reasonAt = args.indexOf("--reason");
+    return commandRebaseSpecs(args[0] ?? fail("rebase-specs requires <change-id>."), reasonAt >= 0 ? args[reasonAt + 1] ?? "" : "", args.includes("--confirm"));
+  }
   if (command === "validate") return commandValidate(args[0]);
-  if (command === "approve") return commandApprove(args[0] ?? fail("approve requires <change-id>."));
+  if (command === "approve") return withProjectLock(() => commandApprove(args[0] ?? fail("approve requires <change-id>.")));
   if (command === "resolve") {
     const [changeId, target, ...rest] = args;
     const words = [target, ...rest];
@@ -132,6 +142,12 @@ async function route(command: string | undefined, args: string[]): Promise<void>
     return commandReopenQa(changeId ?? fail("reopen-qa requires <change-id>."), spec?.startsWith("--") ? "" : spec ?? "", reason?.startsWith("--") ? "" : reason ?? "", rest.includes("--confirm"));
   }
   if (command === "import-result") return commandImportResult(args[0] ?? fail("import-result requires <change-id>."), args[1] ?? fail("import-result requires <task-id>."), args[2] ?? fail("import-result requires <result.yaml>."));
+  if (command === "continue") return commandContinue(args[0] ?? fail("continue requires <change-id>."), args[1] ?? fail("continue requires <task-id>."));
+  if (command === "commit") {
+    const valueOf = (flag: string) => { const at = args.indexOf(flag); return at >= 0 ? args[at + 1] : undefined; };
+    return commandCommit(args[0] ?? fail("commit requires <change-id>."), valueOf("-m") ?? "", valueOf("--task"));
+  }
+  if (command === "reconcile") return commandReconcile(args[0]);
   if (command === "archive") return commandArchive(args[0] ?? fail("archive requires <change-id>."));
   fail(`Unknown command: ${command}\n\n${usage()}`);
 }

@@ -1,0 +1,11 @@
+# systemd user unit template. Copy to ~/.config/systemd/user/specflow-reconcile-<project>.service and fill in the paths.
+[Unit]
+Description=SpecFlow reconcile (<project>)
+
+[Service]
+Type=oneshot
+WorkingDirectory=<absolute project path>
+ExecStart=<absolute project path>/.spec-workflow/bin/specflow reconcile
+# hc, node and git must be found here; variables named in hc.inherit_env must be set here too.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Environment=HTTPS_PROXY=http://127.0.0.1:<port>

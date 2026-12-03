@@ -1,5 +1,7 @@
 import { readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { hostname } from "node:os";
+import { dirname, join } from "node:path";
+import { bootId } from "./clock.js";
 import { type Change, describeChange, migrateChange, now } from "./state.js";
 import { exists, fail, readYaml, writeYaml } from "./util.js";
 
@@ -11,8 +13,11 @@ export function changeDir(changeId: string, project = process.cwd()): string {
   return join(flowDir(project), "changes", changeId);
 }
 
-// One process at a time may read-modify-write a change (an orchestrator may run several commands in parallel).
-// The lock sits next to the change folder so it never moves with an archive and is reentrant within a process.
+// Two locks, both held only for one command's read-modify-write and reentrant within a process:
+// - the change lock guards one change folder; it sits next to the folder so it never moves with an archive;
+// - the project lock guards what changes share: System Specs, the project index and the active-change limit.
+// Order is always change, then project; code holding the project lock never asks for a change lock.
+// Owning a task for hours is not a lock but a lease (leases.ts). Locks serialize processes of one machine.
 export const heldLocks = new Map<string, number>();
 
 export function processAlive(pid: number): boolean {
@@ -24,11 +29,24 @@ export function processAlive(pid: number): boolean {
   }
 }
 
-// A crashed holder leaves its pid behind; an empty file is a live holder between create and write.
+export function lockOwner(): string {
+  return `${hostname()}:${bootId()}:${process.pid}`;
+}
+
+// Whether a lock's owner is certainly gone. A pid only means something on the machine and boot that wrote it, so a
+// lock of another host is never judged from here. A bare pid is the format of older runtimes.
+function ownerGone(owner: string): boolean {
+  if (/^\d+$/.test(owner)) return !processAlive(Number(owner));
+  const [host, boot, pid] = owner.split(":");
+  if (host !== hostname()) return false;
+  return boot !== bootId() || !processAlive(Number(pid));
+}
+
+// A crashed holder leaves its identity behind; an empty file is a live holder between create and write.
 export async function lockHolder(lock: string): Promise<{ content: string; stale: boolean }> {
   const content = (await readFile(lock, "utf8").catch(() => "")).trim();
   const age = Date.now() - ((await stat(lock).catch(() => undefined))?.mtimeMs ?? Date.now());
-  return { content, stale: content ? !processAlive(Number(content)) : age > 5_000 };
+  return { content, stale: content ? ownerGone(content) : age > 5_000 };
 }
 
 // Removing a stale lock must itself be exclusive: otherwise a waiter that saw the stale lock can delete the fresh
@@ -54,21 +72,28 @@ export async function breakStaleLock(lock: string, seen: string): Promise<void> 
   }
 }
 
-export async function withChangeLock<T>(changeId: string, action: () => Promise<T>): Promise<T> {
-  const lock = join(flowDir(), "changes", `.${changeId}.lock`);
+export function withChangeLock<T>(changeId: string, action: () => Promise<T>): Promise<T> {
+  return withLock(join(flowDir(), "changes", `.${changeId}.lock`), `Change ${changeId}`, action);
+}
+
+export function withProjectLock<T>(action: () => Promise<T>, project = process.cwd()): Promise<T> {
+  return withLock(join(flowDir(project), ".project.lock"), "The project", action);
+}
+
+async function withLock<T>(lock: string, subject: string, action: () => Promise<T>): Promise<T> {
   const depth = heldLocks.get(lock) ?? 0;
-  if (depth === 0 && (await exists(join(flowDir(), "changes")))) {
+  if (depth === 0 && (await exists(dirname(lock)))) {
     const deadline = Date.now() + 120_000;
     for (;;) {
       try {
-        await writeFile(lock, String(process.pid), { flag: "wx" });
+        await writeFile(lock, lockOwner(), { flag: "wx" });
         break;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
       const holder = await lockHolder(lock);
       if (holder.stale) { await breakStaleLock(lock, holder.content); continue; }
-      if (Date.now() > deadline) fail(`Change ${changeId} is locked by process ${holder.content || "unknown"} (${lock}).`);
+      if (Date.now() > deadline) fail(`${subject} is locked by ${holder.content || "unknown"} (${lock}). If that owner is another machine that no longer works here, delete the lock file.`);
       await new Promise((done) => setTimeout(done, 100));
     }
   }
@@ -112,6 +137,10 @@ export async function saveChange(change: Change, project = process.cwd()): Promi
 
 export async function updateProjectIndex(project = process.cwd()): Promise<void> {
   if (!(await exists(join(flowDir(project), "changes")))) return;
+  await withProjectLock(() => writeProjectIndex(project), project);
+}
+
+async function writeProjectIndex(project: string): Promise<void> {
   const active = await readAllChanges(project);
   const index: ProjectState = {
     runtime_mode: (await exists(join(flowDir(project), "state.yaml"))) ? (await readYaml<ProjectState>(join(flowDir(project), "state.yaml"))).runtime_mode ?? "managed" : "managed",

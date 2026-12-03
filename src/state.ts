@@ -2,11 +2,14 @@
 // in the specs. Every state change goes through moveSpec / setPhase, which enforce the transition tables below.
 // docs: 01-methodology/state-machine.md mirrors these tables, and a test keeps them equal.
 
+import { type Stamp } from "./clock.js";
+
 export type Role = "planner" | "implementer" | "reviewer";
 export type SubagentRole = "codebase_researcher" | "test_auditor" | "independent_reviewer";
 
 export type Phase = "planning" | "awaiting_plan_approval" | "executing" | "awaiting_archive_approval" | "archived" | "cancelled";
 export type SpecState = "todo" | "ready" | "implementing" | "reviewing" | "repairing" | "qa_passed" | "decision_required" | "blocked";
+export type Release = "qa_passed" | "implemented";
 export type HoldKind = "decision_required" | "blocked";
 
 export interface SpecItem {
@@ -17,6 +20,13 @@ export interface SpecItem {
   paths?: string[];
   // The System Spec domain this spec's Delta Spec merges into at archive; defaults to the spec id.
   domain?: string;
+  // When specs depending on this one may be implemented: after its QA (default), or already once its implementation
+  // is accepted. Their own review always waits for this spec's QA.
+  release?: Release;
+  // Pipeline: the accepted implementer task whose files `specflow commit` has not committed yet.
+  uncommitted?: string;
+  // Upstream specs repaired after this one was implemented; its reviewer checks that it still holds.
+  rechecks?: string[];
   qa_attempts: number;
   qa_report?: string | null;
   // Where a held spec continues when a human resolves it with "previous".
@@ -31,6 +41,12 @@ export interface Lease {
   subagent_role?: SubagentRole;
   spec_id?: string;
   expires_at: string;
+  // When the lease was granted or renewed, so time asleep is not counted against it.
+  granted?: Stamp;
+  // The worker launch has not been confirmed yet; reconcile finds out whether it happened.
+  launching?: boolean;
+  // Reconcile's reminder to a worker that stopped without a result.
+  nudge?: Stamp;
   // The spec state to restore when this lease ends without a result.
   previous_spec_state?: SpecState;
 }
@@ -53,11 +69,13 @@ export interface Change {
   labels?: string[];
   // Source requirement documents (project-root-relative), handed to planners read-only.
   prds?: string[];
+  // Pipeline: the last commit made by `specflow commit`, which reviews are pinned to.
+  commit?: string;
 }
 
 export const PHASE_TRANSITIONS: Record<Phase, Phase[]> = {
   planning: ["awaiting_plan_approval", "cancelled"],
-  awaiting_plan_approval: ["executing"],
+  awaiting_plan_approval: ["executing", "planning"],
   executing: ["awaiting_archive_approval", "planning", "cancelled"],
   awaiting_archive_approval: ["executing", "archived"],
   archived: [],
@@ -121,12 +139,42 @@ export function heldSpecs(change: Change): SpecItem[] {
   return change.specs.filter((spec) => HOLD_STATES.includes(spec.state));
 }
 
-function dependenciesPassed(change: Change, spec: SpecItem): boolean {
+export function dependenciesPassed(change: Change, spec: SpecItem): boolean {
   return spec.depends_on.every((dependency) => getSpec(change, dependency).state === "qa_passed");
 }
 
+// Pipeline: a dependency that still awaits review may be built on when the plan releases it at implementation and it
+// is itself built only on passed specs, so unreviewed work is never stacked more than one layer deep.
+function dependenciesAvailable(change: Change, spec: SpecItem): boolean {
+  return spec.depends_on.every((id) => {
+    const dependency = getSpec(change, id);
+    return dependency.state === "qa_passed" || (dependency.state === "reviewing" && dependency.release === "implemented" && dependenciesPassed(change, dependency));
+  });
+}
+
+// Pipeline: one spec is written while another is reviewed. A spec paused out of its implementation keeps the writer
+// slot, because its unfinished files are still in the working copy.
+function occupiesWriter(spec: SpecItem): boolean {
+  return ["ready", "implementing", "repairing"].includes(spec.state) || (HOLD_STATES.includes(spec.state) && spec.resume_state !== "reviewing");
+}
+
+function promotePipeline(change: Change): void {
+  for (const spec of change.specs) {
+    if (spec.state !== "ready" || dependenciesAvailable(change, spec)) continue;
+    moveSpec(spec, "todo");
+    record(change, "spec_withdrawn", `${spec.id}: a dependency is being repaired or decided`);
+  }
+  const inFlight = change.specs.filter((spec) => IN_FLIGHT.includes(spec.state));
+  if (inFlight.length >= 2 || inFlight.some(occupiesWriter)) return;
+  const spec = change.specs.find((item) => item.state === "todo" && dependenciesAvailable(change, item));
+  if (!spec) return;
+  moveSpec(spec, "ready");
+  record(change, "spec_ready", `${spec.id}${dependenciesPassed(change, spec) ? "" : ": before its dependencies passed QA"}`);
+}
+
 // Makes todo specs whose dependencies passed ready: all of them, or (sequential) one when nothing else is in flight.
-export function promoteReadySpecs(change: Change, sequential: boolean): void {
+export function promoteReadySpecs(change: Change, sequential: boolean, pipeline = false): void {
+  if (pipeline) return promotePipeline(change);
   let eligible = change.specs.filter((spec) => spec.state === "todo" && dependenciesPassed(change, spec));
   if (sequential) eligible = change.specs.some((spec) => IN_FLIGHT.includes(spec.state)) ? [] : eligible.slice(0, 1);
   for (const spec of eligible) {

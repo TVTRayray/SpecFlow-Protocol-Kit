@@ -14,5 +14,5 @@ specs:
     qa_attempts: 0
     qa_report: null
 
-leases: []
+leases: [] # an entry with launching: true is a dispatch whose worker start was never confirmed
 history: []

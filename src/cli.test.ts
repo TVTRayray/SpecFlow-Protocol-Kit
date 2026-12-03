@@ -819,7 +819,7 @@ else console.log("{}");`);
     const task = parse(await readFile(join(handoffDir, taskFile), "utf8")) as { task_id: string; runtime: { provider: string; address: string; report_to: string } };
     assert.deepEqual([task.runtime.provider, task.runtime.address, task.runtime.report_to], ["hc", "t9", "t5x"]);
     assert.ok(launch?.includes(`specflow.task=${task.task_id}`));
-    assert.match(await run(project, "brief", "hc-flow"), /worker: impl-hard-\w{5} \(t9, working\)/);
+    assert.match(await runEnv(project, env, "brief", "hc-flow"), /worker: impl-hard-\w{5} \(t9, working\)/);
 
     await assert.rejects(() => runEnv(project, env, "approve-agent", "hc-flow", task.task_id), /--confirm/);
     assert.match(await runEnv(project, env, "monitor", "hc-flow", task.task_id), /t9\): blocked/);
@@ -961,7 +961,7 @@ test("a lease whose hc worker is still running is renewed instead of expiring", 
     const dead = join(project, "worker-dead");
     const hc = await fakeHc(project, `
 if (args[0] === "run") console.log(JSON.stringify({ address: "t9", state: "live" }));
-else if (args[0] === "get" && require("fs").existsSync(${JSON.stringify(dead)})) { process.stderr.write("no such terminal\\n"); process.exit(1); }
+else if (args[0] === "get" && require("fs").existsSync(${JSON.stringify(dead)})) { process.stderr.write(JSON.stringify({ error: { kind: "not_found" } })); process.exit(3); }
 else if (args[0] === "get") console.log(JSON.stringify({ address: "t9", state: "live", status: "working" }));
 else console.log("{}");`);
     await runEnv(project, hc.env, "dispatch", "hc-live", "implementer", "--spec", "hard");
@@ -1167,6 +1167,153 @@ test("tasks reference the current System Spec of their domain read-only, and pla
     const handoffs = (await readdir(join(dir, "handoffs"))).filter((file) => file.startsWith("implementer-"));
     const status = (await Promise.all(handoffs.map(async (file) => parse(await readFile(join(dir, "handoffs", file), "utf8")) as { target_spec: string; context?: string[] }))).find((task) => task.target_spec === "status");
     assert.equal(status?.context, undefined);
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+async function importPlanner(project: string, changeId: string, fields: Record<string, unknown>): Promise<string> {
+  const task = await taskOf(project, changeId, "planner-");
+  const path = join(project, ".specflow", "changes", changeId, "handoffs", `${task.task_id}.result.yaml`);
+  await writeFile(path, stringify({ task_id: task.task_id, lease_id: task.lease_id, outcome: "completed", summary: "plan", ...fields }));
+  return run(project, "import-result", changeId, task.task_id, path);
+}
+
+test("a completed planner registers its proposed specs, keeping the spec files it wrote", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    await run(project, "new", "planned");
+    await run(project, "dispatch", "planned", "planner");
+    const planner = await taskOf(project, "planned", "planner-");
+    assert.match(await run(project, "prompt", "planned", planner.task_id), /proposed_specs（completed 时必填/);
+    const dir = join(project, ".specflow", "changes", "planned");
+    const written = "# Delta Spec: core\n\n## ADDED Requirements\n\n### Requirement: Core\n\nThe system MUST work.\n";
+    await writeFile(join(dir, "specs", "core.md"), written);
+    const output = await importPlanner(project, "planned", { proposed_specs: [
+      { id: "ui", title: "UI", depends_on: ["core"], paths: ["web/**"], domain: "frontend" },
+      { id: "core", title: "Core" },
+    ] });
+    assert.match(output, /change: awaiting_plan_approval/);
+    const state = parse(await readFile(join(dir, "state.yaml"), "utf8")) as { phase: string; leases: unknown[]; specs: Array<Record<string, unknown>>; history: Array<{ event: string; detail?: string }> };
+    assert.equal(state.phase, "awaiting_plan_approval");
+    assert.deepEqual(state.leases, []);
+    assert.deepEqual(state.specs.map(({ id, title, state: specState, depends_on, paths, domain }) => ({ id, title, specState, depends_on, paths, domain })), [
+      { id: "ui", title: "UI", specState: "todo", depends_on: ["core"], paths: ["web/**"], domain: "frontend" },
+      { id: "core", title: "Core", specState: "todo", depends_on: [], paths: undefined, domain: undefined },
+    ]);
+    assert.equal(await readFile(join(dir, "specs", "core.md"), "utf8"), written);
+    assert.match(await readFile(join(dir, "specs", "ui.md"), "utf8"), /frontend/);
+    assert.ok(state.history.some((event) => event.event === "spec_added" && event.detail === "core kept_existing_file"));
+    assert.equal(state.history.at(-1)?.event, "plan_submitted");
+    await run(project, "approve", "planned");
+    const approved = parse(await readFile(join(dir, "state.yaml"), "utf8")) as { specs: Array<{ id: string; state: string }> };
+    assert.deepEqual(approved.specs.map((spec) => [spec.id, spec.state]), [["ui", "todo"], ["core", "ready"]]);
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("planner import refuses invalid proposed_specs and a plan without specs, changing nothing", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    await run(project, "new", "bad");
+    await run(project, "dispatch", "bad", "planner");
+    const dir = join(project, ".specflow", "changes", "bad");
+    const refuse = async (fields: Record<string, unknown>, pattern: RegExp) => {
+      const before = await readFile(join(dir, "state.yaml"), "utf8");
+      await assert.rejects(() => importPlanner(project, "bad", fields), pattern);
+      assert.equal(await readFile(join(dir, "state.yaml"), "utf8"), before);
+    };
+    await refuse({}, /Planner result registers no specs: list them in proposed_specs/);
+    await refuse({ proposed_specs: [] }, /Planner result registers no specs/);
+    await refuse({ proposed_specs: { id: "a" } }, /proposed_specs rejected: Specs must be a list/);
+    await refuse({ proposed_specs: [{ id: "a", title: "A", depends_on: ["missing"] }] }, /proposed_specs rejected: Spec a depends on unknown spec missing/);
+    await refuse({ proposed_specs: [{ id: "a", title: "A", depends_on: ["b"] }, { id: "b", title: "B", depends_on: ["c"] }, { id: "c", title: "C", depends_on: ["a"] }] }, /dependencies form a cycle: a -> b -> c -> a/);
+    await refuse({ proposed_specs: [{ id: "a", title: "A", depends_on: ["a"] }] }, /Spec a depends on itself/);
+    await refuse({ proposed_specs: [{ id: "a", title: "A" }, { id: "a", title: "Again" }] }, /Spec a is listed twice/);
+    await refuse({ proposed_specs: [{ id: "Bad_Id", title: "A" }] }, /Spec #1: id "Bad_Id" must be lowercase kebab-case/);
+    await refuse({ proposed_specs: [{ id: "a" }] }, /Spec a: title is required/);
+    await refuse({ proposed_specs: [{ id: "a", title: "A", domain: "Not Valid" }] }, /Spec a: domain must be a lowercase kebab-case/);
+    assert.deepEqual(await readdir(join(dir, "specs")), []);
+
+    // Specs registered with add-spec while the planner runs count, and a planner may relist them unchanged.
+    await run(project, "add-spec", "bad", "base", "Base");
+    await refuse({ proposed_specs: [{ id: "base", title: "Base", depends_on: ["extra"] }, { id: "extra", title: "Extra" }] }, /Spec base is already registered with different depends_on/);
+    await importPlanner(project, "bad", { proposed_specs: [{ id: "base", title: "Base" }, { id: "extra", title: "Extra", depends_on: ["base"] }] });
+    const state = parse(await readFile(join(dir, "state.yaml"), "utf8")) as { phase: string; specs: Array<{ id: string; depends_on: string[] }> };
+    assert.equal(state.phase, "awaiting_plan_approval");
+    assert.deepEqual(state.specs.map((spec) => [spec.id, spec.depends_on]), [["base", []], ["extra", ["base"]]]);
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("add-spec keeps a spec file that already exists and writes the template only for a missing one", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    await run(project, "new", "keep");
+    const specs = join(project, ".specflow", "changes", "keep", "specs");
+    await writeFile(join(specs, "core.md"), "# planner wrote this\n");
+    assert.equal((await run(project, "add-spec", "keep", "core", "Core")).trim(), "Added spec core to keep; kept the existing specs/core.md.");
+    assert.equal(await readFile(join(specs, "core.md"), "utf8"), "# planner wrote this\n");
+    assert.equal((await run(project, "add-spec", "keep", "fresh", "Fresh", "--depends-on", "core")).trim(), "Added spec fresh to keep.");
+    assert.match(await readFile(join(specs, "fresh.md"), "utf8"), /Delta Spec/);
+    await assert.rejects(() => run(project, "add-spec", "keep", "core", "Core"), /Spec core already exists/);
+    await assert.rejects(() => run(project, "add-spec", "keep", "late", "Late", "--depends-on", "nope"), /Spec late depends on unknown spec nope/);
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("a plan stuck awaiting approval without specs is sent back to planning by resolve and recovers", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    await run(project, "new", "stuck");
+    const dir = join(project, ".specflow", "changes", "stuck");
+    // What an older runtime left behind: a planner result imported without registering any spec.
+    const statePath = join(dir, "state.yaml");
+    const legacy = parse(await readFile(statePath, "utf8")) as any;
+    legacy.phase = "awaiting_plan_approval";
+    legacy.history.push({ at: new Date().toISOString(), event: "plan_submitted" });
+    await writeFile(statePath, stringify(legacy));
+    await writeFile(join(dir, "specs", "core.md"), "# planner wrote this\n");
+
+    await assert.rejects(() => run(project, "approve", "stuck"), /Cannot approve a plan without specs\. Return it to planning \(specflow resolve stuck planning/);
+    await assert.rejects(() => run(project, "add-spec", "stuck", "core", "Core"), /Specs can only be added while planning/);
+    const advice = await next(project, "stuck");
+    assert.deepEqual(advice.actions.map((action) => [action.kind, action.command]), [["human", "specflow resolve stuck planning --reason \"<plan has no registered specs>\""]]);
+    await assert.rejects(() => run(project, "resolve", "stuck", "previous", "--reason", "x"), /Nothing to resolve: stuck has no change or spec waiting on a decision\. To send the plan back, resolve it to planning\./);
+
+    assert.match(await run(project, "resolve", "stuck", "planning", "--reason", "plan has no registered specs"), /Resolved stuck: planning\./);
+    const resolved = parse(await readFile(statePath, "utf8")) as { phase: string; history: Array<{ event: string; detail?: string }> };
+    assert.equal(resolved.phase, "planning");
+    assert.equal(resolved.history.at(-1)?.detail, "planning: plan has no registered specs");
+    await run(project, "add-spec", "stuck", "core", "Core");
+    assert.equal(await readFile(join(dir, "specs", "core.md"), "utf8"), "# planner wrote this\n");
+    await run(project, "submit-plan", "stuck");
+    await run(project, "approve", "stuck");
+    assert.equal((parse(await readFile(statePath, "utf8")) as { phase: string }).phase, "executing");
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("a human sends a submitted plan back to planning instead of approving it", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  try {
+    await run(process.cwd(), "init", project);
+    await run(project, "new", "rework");
+    await run(project, "add-spec", "rework", "core", "Core");
+    await run(project, "submit-plan", "rework");
+    await run(project, "resolve", "rework", "planning", "--reason", "split core further");
+    await run(project, "add-spec", "rework", "extra", "Extra", "--depends-on", "core");
+    await run(project, "submit-plan", "rework");
+    const state = parse(await readFile(join(project, ".specflow", "changes", "rework", "state.yaml"), "utf8")) as { phase: string; specs: Array<{ id: string; state: string }> };
+    assert.deepEqual([state.phase, state.specs.map((spec) => [spec.id, spec.state])], ["awaiting_plan_approval", [["core", "todo"], ["extra", "todo"]]]);
   } finally {
     await rm(project, { recursive: true, force: true });
   }
