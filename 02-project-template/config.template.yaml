@@ -68,12 +68,13 @@ agents:
 # See docs/03-guides/configuration.md (hc adapter) for every field.
 hc:
   command: {} # per role, default [claude]; the task prompt is appended as the last argument
-  args: {} # e.g. { implementer: [--model, claude-sonnet-5-5], reviewer: [--model, claude-sonnet-5-5] }
+  # Claude Code workers need no skills, slash commands or MCP: [--disable-slash-commands, --strict-mcp-config] keeps them out of every worker's context.
+  args: {} # e.g. { implementer: [--model, claude-sonnet-5-5, --disable-slash-commands, --strict-mcp-config] }
   spec_args: {} # e.g. { hard-slice: { implementer: [--model, claude-opus-5-5] } }
   # hc terminals start from the core's environment, not the dispatcher's: forward what workers need.
   inherit_env: [] # e.g. [HTTP_PROXY, HTTPS_PROXY, NO_PROXY, http_proxy, https_proxy, no_proxy]
   labels: {} # extra terminal labels; specflow.* is reserved
-  prompt_append: {} # e.g. { all: "先读 CLAUDE.md。", reviewer: "只读审查。" }
+  prompt_append: {} # e.g. { reviewer: "只读审查。" }; don't ask a worker to re-read an instruction file its tool already loads
   # report_to: orchestrator # fixed name of the orchestrator terminal; default: the dispatcher's $HC_TERMINAL_ID
 
 # What `specflow reconcile` may do after sleep, network loss or a reboot (docs/03-guides/configuration.md, 中断恢复).
