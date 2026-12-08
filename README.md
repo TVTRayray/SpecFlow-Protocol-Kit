@@ -1,4 +1,4 @@
-# SpecFlow Protocol Kit
+# SpecFlow-Protocol-Kit
 
 面向 AI 编程工具的跨 Agent、可配置 Spec 驱动开发协议。它不要求团队只使用 Codex、Claude Code 或 Cursor 中的任一种；这些工具只是同一协议的不同执行端。
 
