@@ -90,6 +90,7 @@ dispatch 报 `hc launch outcome unknown`，或 `next` 显示 launch 未确认：
 2. 导入：`$SF import-result $C <T> $D/handoffs/<T>.result.yaml`。runtime 自动校验 `task_id`/`lease_id`、**写入范围**（任务自派发以来改动的文件必须在 `allowed_paths`、`derived_paths` 或 `scope_exempt` 内）、reviewer 报告的 Verdict 与 result 一致，以及视觉变更的 Design Conformance。你只需补充判断 runtime 无法判断的内容：
    - reviewer 报告的 Findings 是否实质填写（不只是模板）；
    - 派生文件的内容是否合理（例如 lockfile 是否引入新包），以项目长期授权为准。
+   - implementer 自报的测试结果是否属实：导入前在当前工作树跑一遍项目门禁，**1 轮即可**。偶发失败的连跑由 implementer 和 reviewer 针对受影响的测试做，全量连跑只在归档前做一次；同一轮测试不要在三个角色里重复连跑。
    - planner 结果：runtime 按 `proposed_specs` 登记 spec（校验 id、依赖存在且无环）后才提交计划；你核对它与 `specs/` 下的文件、proposal 的拆分一致。
 3. 导入被拒时按原因处理，保留终端：
    - 列出越界文件：不合理的改动 → `hc send <t>` 让 worker 恢复它们；合理但遗漏的范围 → 问人是否 `add-path`（有运行中的任务也可以加，会同时扩大该任务），批准后重新导入。不要自己 `git checkout` 恢复 worker 的改动。
