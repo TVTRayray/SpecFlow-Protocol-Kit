@@ -158,15 +158,15 @@ agents:
   reviewer: { adapter: hc }
 hc:
   command: { implementer: [claude], reviewer: [claude] }   # 默认 [claude]；任务提示词追加为最后一个参数
-  args:
-    implementer: [--model, claude-sonnet-5-5]
-    reviewer: [--model, claude-sonnet-5-5]
-  spec_args:                                              # 按 spec 覆盖 args（例如难度更高的 slice 换模型）
-    wayland-platform: { implementer: [--model, claude-opus-5-5] }
+  args:                                                   # Claude Code worker 建议都带后两个参数，见下文“Worker 上下文”
+    implementer: [--model, claude-sonnet-5-5, --disable-slash-commands, --strict-mcp-config]
+    reviewer: [--model, claude-sonnet-5-5, --disable-slash-commands, --strict-mcp-config]
+  spec_args:                                              # 按 spec 覆盖 args（整组替换，不与 args 合并）
+    wayland-platform: { implementer: [--model, claude-opus-5-5, --disable-slash-commands, --strict-mcp-config] }
   inherit_env: [HTTPS_PROXY, https_proxy]                 # hc 终端从 core 环境启动，不继承调用方；经 env(1) 显式转发
   labels: { space: searchis }                             # 附加标签；specflow.* 为 runtime 保留
   prompt_append:                                          # 项目特定的追加指令
-    all: 先读 CLAUDE.md 与对应 contract。
+    all: 先读对应 contract。
     reviewer: 只读审查，除 reviews/ 与 handoffs/ 结果外不改文件。
   report_to: orchestrator                                 # 可选；默认是派发者的 $HC_TERMINAL_ID
   outlive_parent: true                                    # 默认 true：主控会话重启时 worker 继续运行
@@ -179,3 +179,16 @@ hc:
 - `hc` 不可用或启动失败时，`dispatch` 报错退出，不建 lease、不留任务包；确认要人工交接时加 `--allow-fallback`，此时记录 `adapter_fallback` 并输出 Manual handoff 提示。
 - `herdr` adapter 已移除：配置中残留 `herdr:` 段或 `adapter: herdr` 会在校验时报错，并提示改用 `hc`。
 - `report_to` 写固定名称时，需要主控终端以该名称运行（例如 `hc run --name orchestrator -- claude`），这样重启主控后无需逐个通知 worker 新地址。
+
+### Worker 上下文
+
+一张工作单的上下文由三部分组成（2026-12 在一个 Rust + Web 项目上实测，implementer 单峰值约 28 万 token）：
+
+| 部分 | 占比 | 怎么减 |
+|---|---|---|
+| 启动固定开销（系统提示、工具、skills 列表、项目指令文件） | 约 4.5 万 | worker 加 `--disable-slash-commands`（去掉 skills 与命令列表，实测少约 7.5k）；`--strict-mcp-config` 在 MCP 已延迟加载时几乎不省，但能防止以后新装的 MCP 进入 worker |
+| 读入的文档与源码 | 约一半增长 | runtime 已在提示词中要求按需定位后再读；项目侧不要让 worker 整份读台账等大文件，按 spec 分节并写明只读本 spec 的一节 |
+| 模型自身输出（思考、写入的代码） | 约一半增长 | 由任务大小决定；单个 spec 过大时让 planner 再拆 |
+
+- `prompt_append` 不要再要求读已自动加载的指令文件：Claude Code 启动时已加载 `CLAUDE.md`（`AGENTS.md` 若是指向它的链接，内容相同），再读一次是纯重复。只有不自动加载该文件的工具，才在对应角色的 `prompt_append` 中要求读取。
+- worker 不需要 skills、斜杠命令和 MCP 工具；需要某个 MCP（例如浏览器验收）的角色，用 `--mcp-config <file>` 只给它这一个。

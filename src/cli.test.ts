@@ -126,6 +126,7 @@ test("returns an allowed QA finding to a bounded repair loop", async () => {
     const implementationTask = parse(await readFile(join(handoffDir, implementationFile), "utf8")) as { task_id: string; lease_id: string };
     const prompt = await run(project, "prompt", "repair-flow", implementationTask.task_id);
     assert.match(prompt, /禁止创建 subagent/);
+    assert.match(prompt, /先 grep -n 定位与 feature 相关的章节/);
     const implementationResult = join(project, "implementation-result.yaml");
     await writeFile(implementationResult, stringify({ task_id: implementationTask.task_id, lease_id: implementationTask.lease_id, outcome: "completed", evidence: { changed_files: ["src/feature.ts"], test_results: ["npm test: passed"] } }));
     await run(project, "import-result", "repair-flow", implementationTask.task_id, implementationResult);

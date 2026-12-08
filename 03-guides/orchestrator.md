@@ -124,7 +124,9 @@ dispatch 报 `hc launch outcome unknown`，或 `next` 显示 launch 未确认：
 
 ### 8.1 开新会话（默认做法）：同一终端里 `/clear`
 
-时机：每天开工、每个 spec 通过 QA 并提交后（没有在途工作，状态全部落盘）、上下文已经较大时。
+时机：每天开工；每个 spec 通过 QA 并提交后（状态全部落盘）；上下文超过约 15 万 token 时（不要等自动 compact：compact 摘要会丢掉细节，而 `/sf-resume` 从文件恢复是完整的）。worker 在跑时也可以 `/clear`，它们的汇报会照常送到这个终端。一个主控会话不要跨多个 spec 连续运行数百轮。
+
+主控自己也要省着读：result.yaml 先看 `outcome`、`summary`、`unresolved_issues`；改动先看 `git diff --stat`，只对需要判断的文件看完整 diff；QA 报告先看 Verdict 与 Findings。
 
 1. 在主控终端执行 `/clear`，然后执行恢复命令 `/sf-resume [change-id]`（`npm run vendor` 安装时放入 `.claude/commands/`，模板见 `02-project-template/orchestrator-resume.command.md`）。没有该命令时，手动执行：读本文件与 `.specflow/ORCHESTRATOR.md` → `$SF brief $C` → 按 §3 继续。
 2. 不要 resume 旧会话：缓存过期后，resume 要把整段历史重新处理一遍，成本远高于读这几份文件（约 1 万 token）。
