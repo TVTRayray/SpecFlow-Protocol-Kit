@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { type Config } from "./config.js";
 import { git } from "./scope.js";
+import { changeDir } from "./store.js";
 import { exists, fail } from "./util.js";
 
 // The project's single review worktree: a detached checkout of the reviewed commit, reused so build caches survive.
@@ -35,4 +36,11 @@ export async function prepareReviewWorktree(config: Config, project: string, com
 
 export async function headCommit(project: string): Promise<string> {
   return (await git(["rev-parse", "--verify", "HEAD"], project).catch(() => fail("execution.pipeline needs a git repository with at least one commit."))).trim();
+}
+
+// The last commit that recorded the change's state: `specflow commit` saves the state first and commits it with the
+// accepted files, so this commit contains every implementation committed so far. Reviews are pinned to it.
+export async function changeCommit(project: string, changeId: string): Promise<string> {
+  const state = join(changeDir(changeId, project), "state.yaml");
+  return (await git(["log", "-1", "--format=%H", "--", state], project)).trim() || headCommit(project);
 }

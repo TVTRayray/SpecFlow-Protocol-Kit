@@ -63,12 +63,15 @@ scenario("pipeline: a spec is written while the previous one is reviewed at its 
   await write(f, "src/a/x", "1\n");
   await write(f, "src/z", "someone else's\n");
   await f.run("commit", "c", "--task", first.task_id, "-m", "feat: a");
-  assert.equal((await f.state()).commit, await git(f, "rev-parse", "HEAD"));
+  assert.equal(await git(f, "status", "--porcelain", ".specflow"), "", "the state is committed with the files it records");
+  assert.equal((await f.state()).specs[0].uncommitted, undefined);
+  assert.match(await f.run("commit", "c", "-m", "chore: nothing"), /Nothing new to commit/);
   assert.match(await git(f, "show", "--name-only", "--format=", "HEAD"), /src\/a\/\[id\]\.ts/);
   assert.match(await git(f, "status", "--porcelain", "src/z"), /\?\?/, "only the accepted files are committed");
   await rm(join(f.project, "src/z"));
 
   const review = await f.dispatch("a", "reviewer");
+  assert.equal(review.commit, await git(f, "rev-parse", "HEAD"), "the review is pinned to the commit that recorded a");
   const writer = await f.dispatch("b");
   assert.match(review.workspace, /specflow-bin\/wt\/.*\/review$/);
   const call = (await f.hc()).calls.find((item) => item[0] === "run" && item.includes(`specflow.task=${review.task_id}`))!;
@@ -147,7 +150,7 @@ scenario("pipeline: a lost reviewer is continued at the commit it reviewed", asy
   await f.run("continue", "c", review.task_id);
   const next = await f.task((await f.state()).leases[0].task_id);
   assert.deepEqual([next.commit, next.workspace], [review.commit, review.workspace]);
-  assert.notEqual(next.commit, (await f.state()).commit);
+  assert.notEqual(next.commit, await git(f, "rev-parse", "HEAD"));
   await verdict(f, next, "pass");
 }, {}, true);
 

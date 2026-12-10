@@ -8,7 +8,7 @@ import { ensureNoActiveLease, leaseOverdue, leaseTerm, releaseLease, settleLease
 import { assertTaskScope, git, nulList, scopeBaseline, worktreeBlobs } from "../scope.js";
 import { registerSpecs } from "./plan.js";
 import { changeDir, flowDir, readAllChanges, readChange, saveChange, withChangeLock } from "../store.js";
-import { headCommit, prepareReviewWorktree } from "../worktree.js";
+import { changeCommit, headCommit, prepareReviewWorktree } from "../worktree.js";
 import { type Result, type Task, taskPrompt, validateResult } from "../task.js";
 import { exists, fail, id, readYaml, templatesDir, writeYaml } from "../util.js";
 
@@ -75,7 +75,7 @@ export async function commandDispatch(changeId: string, role: Role, specId?: str
     // The slot is shared by the project; preparing it under a running reviewer would pull its files away.
     const other = (await readAllChanges()).find((item) => item.change_id !== changeId && item.leases.some((lease) => lease.role === "reviewer"));
     if (other) fail(`Cannot dispatch: the review worktree is used by ${other.change_id}.`);
-    const commit = continues?.commit ?? change.commit ?? await headCommit(process.cwd());
+    const commit = continues?.commit ?? await changeCommit(process.cwd(), changeId);
     const workspace = await prepareReviewWorktree(config, process.cwd(), commit);
     Object.assign(review, { workspace, control_root: process.cwd(), commit, ...(spec?.rechecks?.length ? { rechecks: spec.rechecks } : {}) });
     baseline = await scopeBaseline(workspace);
@@ -170,16 +170,26 @@ export async function commandCommit(changeId: string, message: string, taskId?: 
     if (drifted.length) fail(`Files changed after ${taskId} was accepted:\n${drifted.map((path) => `- ${path}`).join("\n")}`);
     paths.push(...accepted.map(([path]) => path));
   }
-  const dirty = nulList(await git(["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", ...paths], top)).map((entry) => entry.slice(3));
-  if (dirty.length) {
+  const status = async () => nulList(await git(["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", ...paths], top)).map((entry) => entry.slice(3));
+  if (!spec && !(await status()).length) {
+    console.log(`Nothing new to commit; ${changeId} is at ${(await changeCommit(project, changeId)).slice(0, 12)}.`);
+    return;
+  }
+  // The state is saved before committing and goes into the same commit, so the work tree is clean afterwards.
+  // The commit's hash is not stored: reviews read it back from git (changeCommit).
+  const before = structuredClone(change);
+  if (spec) delete spec.uncommitted;
+  record(change, "committed", taskId ?? message.split("\n")[0]);
+  await saveChange(change);
+  const dirty = await status();
+  try {
     await git(["--literal-pathspecs", "add", "-A", "--", ...dirty], top);
     await git(["--literal-pathspecs", "commit", "--quiet", "-m", message, "--only", "--", ...dirty], top);
+  } catch (error) {
+    await saveChange(before);
+    throw error;
   }
-  change.commit = await headCommit(project);
-  if (spec) delete spec.uncommitted;
-  record(change, "committed", `${change.commit.slice(0, 12)}${taskId ? `: ${taskId}` : ""}`);
-  await saveChange(change);
-  console.log(`${dirty.length ? `Committed ${dirty.length} file(s)` : "Nothing new to commit"}; ${changeId} is at ${change.commit.slice(0, 12)}.`);
+  console.log(`Committed ${dirty.length} file(s); ${changeId} is at ${(await headCommit(project)).slice(0, 12)}.`);
 }
 
 async function confirmLaunch(change: Change, task: Task): Promise<void> {
