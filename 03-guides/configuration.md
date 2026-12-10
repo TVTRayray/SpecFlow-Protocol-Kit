@@ -112,7 +112,7 @@ execution:
   # worktree_dir: ../wt        # 可选；默认 ~/.cache/specflow（$XDG_CACHE_HOME）
 ```
 
-- 导入 implementer 结果后必须运行 `specflow commit <change> --task <T> -m "..."` 才能继续派发。它只提交该任务被接受的文件和 change 目录；文件在接受后又被改动则拒绝。流水线中不要用 `git add -A`：它会把另一个 worker 未完成的改动一起提交。
+- 导入 implementer 结果后必须运行 `specflow commit <change> --task <T> -m "..."` 才能继续派发。它只提交该任务被接受的文件和 change 目录；文件在接受后又被改动则拒绝。状态文件在提交前写好并进入同一提交，提交后工作区是干净的；reviewer 固定在最近一次记录该 change 状态的提交上（从 git 读取，不再存入 `state.yaml`）。流水线中不要用 `git add -A`：它会把另一个 worker 未完成的改动一起提交。
 - 审查 worktree 每个项目一个，复用以保留构建缓存；每次派发 reviewer 时强制切到被审提交并清除未被忽略的文件，不要在里面放东西。被 git 忽略的内容（`target/`、`node_modules/`、`.env` 等）首次需要重新生成，测试命令必须能在干净检出中运行。
 - 放行与返修规则见 `docs/01-methodology/state-machine.md`。planner 用 `release: implemented`（或 `add-spec --release implemented`）声明哪些 spec 可以提前放行下游，由人在计划审批时确认。
 - 启用或关闭都要在没有任务运行时进行。

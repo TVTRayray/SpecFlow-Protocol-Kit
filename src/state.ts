@@ -69,8 +69,6 @@ export interface Change {
   labels?: string[];
   // Source requirement documents (project-root-relative), handed to planners read-only.
   prds?: string[];
-  // Pipeline: the last commit made by `specflow commit`, which reviews are pinned to.
-  commit?: string;
 }
 
 export const PHASE_TRANSITIONS: Record<Phase, Phase[]> = {
@@ -196,7 +194,7 @@ export function describeChange(change: Change): string {
   return `${change.phase}${holds.length ? ` [${holds.join(", ")}]` : ""}`;
 }
 
-type LegacyChange = Omit<Change, "phase"> & { phase?: Phase; state?: string; resume_state?: string; leases: Array<Lease & { previous_change_state?: string }> };
+type LegacyChange = Omit<Change, "phase"> & { phase?: Phase; state?: string; resume_state?: string; commit?: string; leases: Array<Lease & { previous_change_state?: string }> };
 
 function legacyPhase(state: string | undefined, change: LegacyChange): Phase {
   switch (state) {
@@ -221,6 +219,8 @@ function legacyPhase(state: string | undefined, change: LegacyChange): Phase {
 // Reads a state.yaml written before phases existed. The old change-level state becomes a phase; an old
 // blocked/decision_required state becomes a change-level hold, so it still needs a human resolution.
 export function migrateChange(raw: LegacyChange): Change {
+  // The pinned commit is now read from git (worktree.ts changeCommit): a hash stored here could never be committed with it.
+  delete raw.commit;
   if (raw.phase) return raw as Change;
   const { state, resume_state: resume, ...rest } = raw;
   const change = rest as Change;
