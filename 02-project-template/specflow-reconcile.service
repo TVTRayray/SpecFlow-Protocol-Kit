@@ -1,10 +1,14 @@
 # systemd user unit template. Copy to ~/.config/systemd/user/specflow-reconcile-<project>.service and fill in the paths.
+# Oneshot: each run exits; nothing stays resident. Remove with systemctl --user disable --now specflow-reconcile-<project>.timer.
 [Unit]
 Description=SpecFlow reconcile (<project>)
 
 [Service]
 Type=oneshot
 WorkingDirectory=<absolute project path>
+# Only when a worker holds a lease: otherwise systemd skips the run (no node, no failure, no notice), so the timer
+# costs nothing once the project is idle or gone. grep exits 1 (no lease) or 2 (no project): both mean "skip".
+ExecCondition=/bin/sh -c 'grep -qs "^  - id: lease-" <absolute project path>/.specflow/changes/*/state.yaml'
 ExecStart=<absolute project path>/.spec-workflow/bin/specflow reconcile
 # hc, node and git must be found here; variables named in hc.inherit_env must be set here too.
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin

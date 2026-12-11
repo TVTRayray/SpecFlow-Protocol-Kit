@@ -84,7 +84,7 @@ execution:
   scope_exempt: [.claude/settings.local.json]
 ```
 
-派发前已存在的改动、编排者在任务运行期间的提交（内容未变）都不计入。越界时：恢复这些文件，或由人批准 `specflow add-path <change> <spec> --path '<glob>' --reason "..." --confirm`（spec 有运行中的任务时，该任务的 `allowed_paths` 一并扩大），然后重新导入。派生文件的**内容**是否合理（例如是否引入新包）仍由编排者检查。非 git 工作区无法校验，history 记录 `scope_unchecked`，导入时输出警告。
+派发前已存在的改动、编排者在任务运行期间的提交（内容未变）都不计入。任务运行期间升级 vendored runtime（`.spec-workflow/`）也不计入，前提是它与自带的 `MANIFEST.sha256` 完全一致；不一致（例如被 worker 改过）则按越界处理。越界时：恢复这些文件，或由人批准 `specflow add-path <change> <spec> --path '<glob>' --reason "..." --confirm`（spec 有运行中的任务时，该任务的 `allowed_paths` 一并扩大），然后重新导入。派生文件的**内容**是否合理（例如是否引入新包）仍由编排者检查。非 git 工作区无法校验，history 记录 `scope_unchecked`，导入时输出警告。
 
 glob 规则：`**` 跨目录，`*` 与 `?` 不跨 `/`；不含通配符的路径同时覆盖其子树。
 
@@ -94,7 +94,7 @@ glob 规则：`**` 跨目录，`*` 与 `?` 不跨 `/`；不含通配符的路径
 
 `execution.max_parallel_workers` 限制同一 change 的有效 lease 数量；`auto_start_next_ready_spec: true` 时，QA 通过后 runtime 会自动派发下一个已 ready 的 implementer（这次派发失败不影响导入，命令输出警告与要手动运行的 dispatch 命令）。
 
-`execution.lease_minutes` 对 hc worker 是**无人观察时的期限**：lease 到期时若 hc 报告 worker 仍在运行，runtime 在下一次写操作中续期（history 记录 `lease_renewed`），`brief` 显示 `worker alive`；hc 明确答复 worker 已退出或终端不存在后才按时间回收；hc 无法询问（超时、core 未运行）时状态为 `unknown`，lease 保持不变。manual 交接没有可观察的 worker，到期即回收。期限只计机器醒着的时间（Linux），休眠与关机不消耗。
+`execution.lease_minutes` 对 hc worker 是**无人观察时的期限**：lease 到期时若 hc 报告 worker 仍在运行，runtime 在下一次写操作中续期（history 记录 `lease_renewed`，lease 记下续期次数），`brief` 显示 `worker alive`。超过期限仍在运行的 worker 可能已卡住（做完却没写结果、停在交互提示上），所以从到期起 `next` 给出 `operator` 动作、`brief` 标注 `past its lease N×: may be stalled`、启用 recovery 时 `reconcile` 通知人，直到它交付或被结束；hc 明确答复 worker 已退出或终端不存在后才按时间回收；hc 无法询问（超时、core 未运行）时状态为 `unknown`，lease 保持不变。manual 交接没有可观察的 worker，到期即回收。期限只计机器醒着的时间（Linux），休眠与关机不消耗。
 
 当前 runtime 将 subagent 改为 `orchestrator_only`：仅编排器可派发配置允许的只读辅助任务。仍必须保持零 writable paths、深度不超过 1、有限时长，并禁止递归创建。使用 `specflow dispatch-subagent` 派发，结果只写入 handoff，不改变主 change 状态。
 
@@ -133,7 +133,7 @@ execution:
 | 观察到 | 动作 |
 |---|---|
 | worker 已停下或已消失，且结果文件合法 | `auto_import` 列出的角色自动导入（范围等检查不变）；其余只提示 |
-| worker 运行中 | 不动 |
+| worker 运行中 | 不动；已超过 lease 期限（续期过）时通知人检查它是否卡住，相同情况只通知一次 |
 | worker `error`，在线 | 提醒一次；醒着 5 分钟后仍 `error` → 结束它并续作 |
 | worker 停下但没有结果 | 提醒一次；仍无结果 → 交给人 |
 | worker 确定消失且没有结果 | 续作：新 task、新 lease、沿用原 git 基线，同一任务最多 `max_redispatch` 次 |
@@ -144,9 +144,9 @@ execution:
 
 `reconcile` 从不执行 `approve`、`resolve`、`archive`、`reopen-qa`、`add-path`、`approve-agent`，也不提交 git。新情况发给 `hc.report_to`（或派发者终端），收不到时用 `notify_command`；相同情况只通知一次。
 
-机器连续醒着 `stable_seconds` 后才动作，避免短暂唤醒造成误操作。定时运行用 `02-project-template/specflow-reconcile.{service,timer}`（systemd 用户单元，需人安装）。定时器的环境没有主控终端的变量，`hc.inherit_env` 需要的变量要写进 service。
+机器连续醒着 `stable_seconds` 后才动作，避免短暂唤醒造成误操作。定时运行用 `02-project-template/specflow-reconcile.{service,timer}`（systemd 用户单元，需人安装）。service 是 oneshot，不常驻；它的 `ExecCondition` 只在有活跃 lease 时才启动 reconcile，项目空闲或删除后定时器只剩一次 grep 的开销。项目不再使用时 `systemctl --user disable --now specflow-reconcile-<project>.timer` 并删除两个单元文件。定时器的环境没有主控终端的变量，`hc.inherit_env` 需要的变量要写进 service。
 
-注意：worker 挂起但 hc 仍报 `working` 时无法识别。若项目要求导入 implementer 结果前先跑门禁或提交，不要把 `implementer` 放进 `auto_import`。
+注意：worker 挂起但 hc 仍报 `working` 时，runtime 无法区分“慢”与“卡住”，只能在超过 lease 期限后提示人查看（`hc read <address> --lines 60`）；`lease_minutes` 应设为正常任务耗时的上限附近，太大则提示来得晚。若项目要求导入 implementer 结果前先跑门禁或提交，不要把 `implementer` 放进 `auto_import`。
 
 ## hc adapter（herdr-core）
 

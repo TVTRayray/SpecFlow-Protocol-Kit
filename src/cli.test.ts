@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import test from "node:test";
@@ -895,6 +896,43 @@ async function taskOf(project: string, changeId: string, prefix: string): Promis
   return parse(await readFile(join(dir, files.at(-1)!), "utf8"));
 }
 
+test("an upgrade of the vendored runtime during a task is not the task's write; an edit of it is", async () => {
+  const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
+  const manifest = (files: Record<string, string>) => Object.entries(files).map(([path, text]) => `${createHash("sha256").update(text).digest("hex")}  ${path}`).join("\n") + "\n";
+  const install = async (files: Record<string, string>) => {
+    for (const [path, text] of Object.entries(files)) await writeIn(project, `.spec-workflow/${path}`, text);
+    await writeIn(project, ".spec-workflow/MANIFEST.sha256", manifest(files));
+  };
+  try {
+    await run(process.cwd(), "init", project);
+    await writeIn(project, "src/app.ts", "a\n");
+    await install({ VERSION: "commit: old\n", "dist/specflow.mjs": "old\n" });
+    await gitIn(project, "init", "-q");
+    await gitIn(project, "add", "-A");
+    await gitIn(project, "commit", "-qm", "base");
+    await run(project, "new", "up");
+    await run(project, "add-spec", "up", "core", "Core", "--path", "src/**");
+    await run(project, "submit-plan", "up");
+    await run(project, "approve", "up");
+    await run(project, "dispatch", "up", "implementer", "--spec", "core");
+    const task = await taskOf(project, "up", "implementer-");
+    await writeIn(project, "src/app.ts", "b\n");
+    await install({ VERSION: "commit: new\n", "dist/specflow.mjs": "new\n", "docs/guide.md": "g\n" });
+    await writeIn(project, ".spec-workflow/dist/specflow.mjs", "edited by the worker\n");
+    const resultPath = join(project, ".specflow", "changes", "up", "handoffs", `${task.task_id}.result.yaml`);
+    await writeFile(resultPath, stringify({ task_id: task.task_id, lease_id: task.lease_id, outcome: "completed", evidence: { changed_files: ["src/app.ts"], test_results: ["ok"] } }));
+    await assert.rejects(() => run(project, "import-result", "up", task.task_id, resultPath), /outside its allowed_paths:\n- \.spec-workflow\/MANIFEST\.sha256\n- \.spec-workflow\/VERSION\n- \.spec-workflow\/dist\/specflow\.mjs\n- \.spec-workflow\/docs\/guide\.md/);
+    await writeIn(project, ".spec-workflow/dist/specflow.mjs", "new\n");
+    await run(project, "import-result", "up", task.task_id, resultPath);
+    const state = parse(await readFile(join(project, ".specflow", "changes", "up", "state.yaml"), "utf8")) as { history: Array<{ event: string; detail?: string }> };
+    assert.match(state.history.find((event) => event.event === "scope_checked")?.detail ?? "", /exempt: \.spec-workflow\/MANIFEST\.sha256/);
+    const accepted = ((await taskOf(project, "up", "implementer-")) as any).imported.files;
+    assert.deepEqual(Object.keys(accepted), ["src/app.ts"], "the upgrade is not committed as the task's work");
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
 test("import refuses files the task changed outside its allowed paths, allowing derived, exempt and pre-existing changes", async () => {
   const project = await mkdtemp(join(tmpdir(), "specflow-test-"));
   try {
@@ -971,13 +1009,16 @@ else console.log("{}");`);
     overdue.leases[0].expires_at = new Date(Date.now() - 60_000).toISOString();
     await writeFile(statePath, stringify(overdue));
 
-    assert.match(await runEnv(project, hc.env, "next", "hc-live"), /\[wait\] Wait for implementer:hard/);
+    assert.match(await runEnv(project, hc.env, "next", "hc-live"), /\[operator\] The worker of implementer:hard .* has run past its lease \(1 × lease_minutes/);
     assert.match(await runEnv(project, hc.env, "brief", "hc-live"), /worker alive \(renewed on next write\)/);
     await runEnv(project, hc.env, "dispatch-subagent", "hc-live", "codebase_researcher");
     const renewed = parse(await readFile(statePath, "utf8")) as any;
     const lease = renewed.leases.find((item: { role: string }) => item.role === "implementer");
     assert.ok(Date.parse(lease.expires_at) > Date.now());
     assert.ok(renewed.history.some((event: { event: string }) => event.event === "lease_renewed"));
+    assert.equal(lease.renewals, 1);
+    assert.match(await runEnv(project, hc.env, "brief", "hc-live"), /past its lease 1×: may be stalled/);
+    assert.match(await runEnv(project, hc.env, "next", "hc-live"), /has run past its lease .*may be stalled/, "a renewed lease still asks for a look");
 
     lease.expires_at = new Date(Date.now() - 60_000).toISOString();
     await writeFile(statePath, stringify(renewed));

@@ -1,4 +1,5 @@
-import { readdir, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { type Change, record } from "./state.js";
 import { type Config } from "./config.js";
@@ -122,9 +123,35 @@ export interface ScopeReport {
   exempt: string[];
 }
 
-export function checkScope(task: Task, changed: string[], config: Config, concurrentTasks: Task[]): ScopeReport {
+// The vendored runtime (`npm run vendor` in the kit installs it here) may be upgraded while a task runs.
+export const VENDORED_RUNTIME = ".spec-workflow";
+
+async function listFiles(root: string, dir = root): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const nested = await Promise.all(entries.map((entry) => entry.isDirectory() ? listFiles(root, join(dir, entry.name)) : [relative(root, join(dir, entry.name))]));
+  return nested.flat();
+}
+
+// Whether the vendored runtime is exactly what its manifest records: an upgrade writes both, a worker's edit does not.
+export async function vendoredRuntimeIntact(project: string): Promise<boolean> {
+  const root = join(project, VENDORED_RUNTIME);
+  try {
+    const expected = new Map((await readFile(join(root, "MANIFEST.sha256"), "utf8")).split("\n").filter(Boolean).map((line) => {
+      const [hash, ...name] = line.split("  ");
+      return [name.join("  "), hash] as const;
+    }));
+    const actual = (await listFiles(root)).filter((file) => file !== "MANIFEST.sha256");
+    if (actual.length !== expected.size) return false;
+    for (const file of actual) if (expected.get(file) !== createHash("sha256").update(await readFile(join(root, file))).digest("hex")) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function checkScope(task: Task, changed: string[], config: Config, concurrentTasks: Task[], exempt: string[] = []): ScopeReport {
   const allowed = [...task.allowed_paths, ...runtimeOwnedPaths(task)];
-  const exemptGlobs = config.execution?.scope_exempt ?? [];
+  const exemptGlobs = [...exempt, ...(config.execution?.scope_exempt ?? [])];
   const report: ScopeReport = { outside: [], derived: [], concurrent: [], exempt: [] };
   for (const path of changed) {
     if (anyGlob(allowed, path)) continue;
@@ -171,7 +198,9 @@ export async function assertTaskScope(change: Change, task: Task, config: Config
     if (active !== change) for (const path of [...files.keys()]) if (path.startsWith(`.specflow/changes/${active.change_id}/`) || path.startsWith(`.specflow/changes/.${active.change_id}.lock`)) files.delete(path);
   }
   const changed = [...files.keys()];
-  const report = checkScope(task, changed, config, concurrent);
+  // An upgrade of the runtime during the task is not the task's write, as long as the copy matches its manifest.
+  const runtimeChanged = changed.some((path) => path.startsWith(`${VENDORED_RUNTIME}/`));
+  const report = checkScope(task, changed, config, concurrent, runtimeChanged && await vendoredRuntimeIntact(process.cwd()) ? [`${VENDORED_RUNTIME}/**`] : []);
   if (report.outside.length) {
     const widen = task.role === "implementer" && task.target_spec
       ? `, or have a human approve the scope: specflow add-path ${change.change_id} ${task.target_spec} --path '<glob>' --reason "<why>" --confirm`
