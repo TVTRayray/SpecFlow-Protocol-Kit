@@ -47,6 +47,8 @@ export interface Lease {
   launching?: boolean;
   // Reconcile's reminder to a worker that stopped without a result.
   nudge?: Stamp;
+  // How often the lease ran out while its worker still ran. A worker past its lease may be stalled: say so.
+  renewals?: number;
   // The spec state to restore when this lease ends without a result.
   previous_spec_state?: SpecState;
 }

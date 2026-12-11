@@ -60,7 +60,8 @@ export async function commandBrief(changeId: string | undefined, eventCount: num
       const when = relativeTime(new Date(leaseExpiry(lease)).toISOString());
       const status = (expired.some((item) => item.id === lease.id) ? `EXPIRED ${when}`
         : leaseOverdue(lease) ? (state === "unknown" ? `overdue ${when}, worker unknown (kept)` : `overdue ${when}, worker alive (renewed on next write)`)
-        : `expires ${when}`) + (["none", "working"].includes(state) ? "" : `  [${lease.launching ? "launch unconfirmed" : state}]`);
+        : `expires ${when}`) + (["none", "working"].includes(state) ? "" : `  [${lease.launching ? "launch unconfirmed" : state}]`)
+        + (lease.renewals ? `  [past its lease ${lease.renewals}×: may be stalled]` : "");
       lines.push(`  ${lease.task_id}  ${lease.role}${lease.spec_id ? `:${lease.spec_id}` : ""}  ${status}${runtime ? `  ${describeRuntime(runtime)}` : ""}`);
     }
     const recent = eventCount > 0 ? source.history.slice(-eventCount) : [];

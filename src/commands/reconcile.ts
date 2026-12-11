@@ -6,7 +6,7 @@ import { type Lease, type Role, describeChange, record } from "../state.js";
 import { type Stamp, awakeSince, sleptSince, stamp } from "../clock.js";
 import { type Config, readConfig } from "../config.js";
 import { type WorkerState, findHcWorker, hcCommand, terminalState, workerState } from "../hc.js";
-import { observeWorkers, releaseLease } from "../leases.js";
+import { leaseOverrun, observeWorkers, overrunNotice, releaseLease } from "../leases.js";
 import { nextActions } from "../next.js";
 import { changeDir, changeIds, readChange, saveChange, withChangeLock } from "../store.js";
 import { type Result, type Task } from "../task.js";
@@ -139,7 +139,11 @@ async function reconcileWorker(id: string, lease: Lease, task: Task, config: Con
   const state: WorkerState = await workerState(task.runtime, process.cwd());
   if (state === "unknown") { notices.push(`${label}: hc cannot be asked; lease kept, nothing replaced`); return; }
   if (state === "blocked") { notices.push(`${label}: worker ${task.runtime!.address} is blocked; a human must look`); return; }
-  if (state === "working" || state === "none") return;
+  if (state === "none") return;
+  if (state === "working") {
+    if (leaseOverrun(lease)) notices.push(`${label}: worker ${task.runtime!.address} ${overrunNotice(lease, config.execution?.lease_minutes ?? 45).replace("<address>", task.runtime!.address)}`);
+    return;
+  }
   if (await hasResult(id, task)) {
     const path = join(changeDir(id), "handoffs", `${task.task_id}.result.yaml`);
     if (!config.recovery?.auto_import?.includes(task.role as Role)) { notices.push(`${label}: result ready; check and import it`); return; }

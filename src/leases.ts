@@ -20,6 +20,16 @@ export function leaseOverdue(lease: Lease): boolean {
   return leaseExpiry(lease) <= Date.now();
 }
 
+// A worker still running after its lease ran out: done but silent, waiting on something, or slow. A person looks.
+export function leaseOverrun(lease: Lease): boolean {
+  return (lease.renewals ?? 0) > 0 || leaseOverdue(lease);
+}
+
+export function overrunNotice(lease: Lease, minutes: number): string {
+  const times = Math.max(lease.renewals ?? 0, 1);
+  return `has run past its lease (${times} × lease_minutes ${minutes}); it may be stalled. Look at its terminal (hc read <address> --lines 60): if it finished without a result, remind it to write one; if it is stuck, end it (hc kill) and run specflow continue; if it is still progressing, keep waiting`;
+}
+
 // The worker state behind each lease; the clock alone decides only for workers nobody can observe.
 export async function observeWorkers(change: Change, project = process.cwd(), overdueOnly = false): Promise<Map<string, WorkerState>> {
   const states = new Map<string, WorkerState>();
@@ -41,8 +51,8 @@ export function settleWith(change: Change, workers: Map<string, WorkerState>, co
     const state = workers.get(lease.id) ?? "none";
     if (state === "unknown") continue;
     if (state !== "lost" && state !== "none") {
-      Object.assign(lease, leaseTerm(config.execution?.lease_minutes ?? 45));
-      record(change, "lease_renewed", `${lease.id}:${lease.task_id}: worker still running`);
+      Object.assign(lease, leaseTerm(config.execution?.lease_minutes ?? 45), { renewals: (lease.renewals ?? 0) + 1 });
+      record(change, "lease_renewed", `${lease.id}:${lease.task_id}: worker still running (${lease.renewals} time(s) past its lease)`);
     } else if (lease.id !== preserveLeaseId) {
       releaseLease(change, lease);
       record(change, "lease_expired", `${lease.id}:${lease.task_id}`);

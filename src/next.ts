@@ -1,7 +1,7 @@
 import { type Change, type Lease, dependenciesPassed } from "./state.js";
 import { type Config } from "./config.js";
 import { type WorkerState } from "./hc.js";
-import { leaseExpiry, settleWith } from "./leases.js";
+import { leaseExpiry, leaseOverrun, overrunNotice, settleWith } from "./leases.js";
 
 export interface NextAction {
   kind: "dispatch" | "wait" | "operator" | "human" | "anomaly";
@@ -42,6 +42,7 @@ export function nextActions(source: Change, config: Config, workers = new Map<st
     if (state === "lost") { actions.push({ kind: "operator", spec_id: lease.spec_id, task_id: lease.task_id, detail: `The worker of ${label(lease)} task ${lease.task_id} is gone. If it wrote a result, import it (${result}); otherwise continue its work with a new worker.`, command: `specflow continue ${c} ${lease.task_id}` }); continue; }
     if (state === "stopped" || state === "error") { actions.push({ kind: "operator", spec_id: lease.spec_id, task_id: lease.task_id, detail: `The worker of ${label(lease)} task ${lease.task_id} is no longer working (${state}). Import its result if it wrote one; otherwise look at it and remind it, or end it and use specflow continue.`, command: result }); continue; }
     if (state === "unknown") { actions.push({ kind: "wait", spec_id: lease.spec_id, task_id: lease.task_id, detail: `hc cannot be asked about ${label(lease)} task ${lease.task_id}; keep its lease and do not dispatch a replacement.`, command: result }); continue; }
+    if (lease.role !== "subagent" && leaseOverrun(lease)) { actions.push({ kind: "operator", spec_id: lease.spec_id, task_id: lease.task_id, detail: `The worker of ${label(lease)} task ${lease.task_id} ${overrunNotice(lease, config.execution?.lease_minutes ?? 45)}.`, command: result }); continue; }
     actions.push({ kind: "wait", spec_id: lease.spec_id, task_id: lease.task_id, detail: `Wait for ${label(lease)} task ${lease.task_id} (lease expires ${relativeTime(new Date(leaseExpiry(lease)).toISOString())}); import its result when the worker reports.`, command: result });
   }
   if (change.hold) {

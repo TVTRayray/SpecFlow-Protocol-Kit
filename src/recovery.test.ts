@@ -49,6 +49,22 @@ scenario("reconcile imports a delivered result whose message was lost, and tells
   assert.equal(runs(await f.hc()), 1);
 });
 
+scenario("a worker that runs past its lease is reported as possibly stalled, once", async (f) => {
+  await f.plan("c", { a: "src/a/**" });
+  await f.dispatch("a");
+  await f.hc((hc) => { hc.terminals.orchestrator = { status: "idle" }; });
+  assert.doesNotMatch(await f.run("reconcile"), /past its lease/);
+  await f.edit("c", (state) => { state.leases[0].expires_at = new Date(0).toISOString(); });
+  assert.match(await f.run("reconcile"), /worker t1 has run past its lease .*hc read t1 --lines 60/);
+  const sent = async () => (await f.hc()).calls.filter((call) => call[0] === "send" && call[1] === "orchestrator").length;
+  const once = await sent();
+  assert.ok(once >= 1);
+  await f.run("reconcile");
+  assert.equal(await sent(), once, "reported once while nothing changes");
+  assert.equal((await f.state()).leases.length, 1, "the lease is kept and nothing is replaced");
+  assert.equal(runs(await f.hc()), 1);
+});
+
 scenario("roles outside auto_import are only reported", async (f) => {
   await f.plan("c", { a: "src/a/**" });
   await f.result(await f.dispatch("a"));

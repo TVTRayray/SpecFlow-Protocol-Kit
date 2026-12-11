@@ -14,7 +14,7 @@
 - 修改业务代码，或替 worker 写 `result.yaml` / `reviews/*.md`。
 - 修改规划工件（`proposal.md`、`specs/`、`design.md`、`ux-design.md`、`docs/design/`、PRD），除非人明确授权且决定已记录。
 - 未经人明确授权运行 `approve`、`resolve`、`reopen-qa`、`archive`、`approve-agent`、`add-path`、`rebase-specs`，或替 worker 回答权限/问题对话框（不用 `hc keys` / `hc send --force` 绕过 blocked）。
-- 用 `sleep` 轮询。等待 worker 时直接结束本轮；worker 的 `hc send` 报告和 hc 的 blocked/error/exited 通知会作为下一条输入唤醒你。
+- 用 `sleep` 轮询。等待 worker 时直接结束本轮；worker 的 `hc send` 报告和 hc 的 blocked/error/exited 通知会作为下一条输入唤醒你。卡住的 worker 不会发消息，也不会触发这些通知；要让这种情况也能唤醒你，项目需启用 `recovery` 并安装定时 reconcile（见配置参考“中断恢复”），它会在 worker 超过 lease 期限时通知你。
 - 关闭不是你派发的终端；`hc server stop/restart`。
 - 编辑 `.spec-workflow/`（只读；runtime 需要改动时告诉人，由人在 kit 中修改后重新安装）。
 
@@ -52,7 +52,7 @@ D=.specflow/changes/$C
 |---|---|
 | `dispatch` | 派发（§4）。若项目规定"QA 通过后先提交"，确认上一个 spec 已提交再派发 |
 | `wait` | 有 worker 在跑，或 spec 在等依赖的 QA。若没有其他动作，结束本轮。hc worker 存活时 lease 自动续期（`brief` 显示 `worker alive`），不需要你处理 |
-| `operator` | 你检查后执行：过期 lease（worker 已退出或终端消失）→ 看旧 worker 是否其实已完成，有结果就先导入；`submit-plan`/`validate` → 先检查工件 |
+| `operator` | 你检查后执行：过期 lease（worker 已退出或终端消失）→ 看旧 worker 是否其实已完成，有结果就先导入；worker 超过 lease 期限仍在运行（`has run past its lease`）→ `hc read <address> --lines 60` 看它是否还在推进，做完没写结果就 `hc send` 提醒，卡死则告诉人、经同意后 `hc kill` 再 `$SF continue`；`submit-plan`/`validate` → 先检查工件 |
 | `human` | 升级给人（§6），结束本轮 |
 | `anomaly` | 不要自行修状态；把 `brief` 输出和 history 证据交给人 |
 
@@ -147,6 +147,6 @@ hc run --keep --name orchestrator --label herdr.space=<space-id> --label herdr.t
 
 ### 8.3 lease 在、worker 不在
 
-hc worker 存活时 lease 会续期；lease 过期说明 worker 已退出或终端消失。
+hc worker 存活时 lease 会续期；lease 过期说明 worker 已退出或终端消失。续期过的 lease 说明 worker 跑得比预期久，`next` 会持续提示查看，不要只是继续等待。
 
 先看工作区是否有未提交的改动和结果文件，再向人报告。有结果就导入；没有结果且 hc 明确答复 worker 已消失时，人同意后运行 `$SF continue $C <T>`：立即以新 lease 续作，沿用原 git 基线，不必等 lease 过期。worker 仍在但停住时，先 `hc send` 提醒，仍无效再由人决定是否 `hc kill` 后续作。启用后 `reconcile` 会自动续作，最多 `max_redispatch` 次，超过则通知人；收到它的消息后先 `brief` 再继续。hc 无法询问（`unknown`）时不要下“worker 已死”的结论。
