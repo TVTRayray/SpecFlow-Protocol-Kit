@@ -144,7 +144,7 @@ execution:
 
 `reconcile` 从不执行 `approve`、`resolve`、`archive`、`reopen-qa`、`add-path`、`approve-agent`，也不提交 git。新情况发给 `hc.report_to`（或派发者终端），收不到时用 `notify_command`；相同情况只通知一次。
 
-机器连续醒着 `stable_seconds` 后才动作，避免短暂唤醒造成误操作。定时运行用 `02-project-template/specflow-reconcile.{service,timer}`（systemd 用户单元，需人安装）。定时器的环境没有主控终端的变量，`hc.inherit_env` 需要的变量要写进 service。
+机器连续醒着 `stable_seconds` 后才动作，避免短暂唤醒造成误操作。定时运行用 `02-project-template/specflow-reconcile.{service,timer}`（systemd 用户单元，需人安装）。service 是 oneshot，不常驻；它的 `ExecCondition` 只在有活跃 lease 时才启动 reconcile，项目空闲或删除后定时器只剩一次 grep 的开销。项目不再使用时 `systemctl --user disable --now specflow-reconcile-<project>.timer` 并删除两个单元文件。定时器的环境没有主控终端的变量，`hc.inherit_env` 需要的变量要写进 service。
 
 注意：worker 挂起但 hc 仍报 `working` 时，runtime 无法区分“慢”与“卡住”，只能在超过 lease 期限后提示人查看（`hc read <address> --lines 60`）；`lease_minutes` 应设为正常任务耗时的上限附近，太大则提示来得晚。若项目要求导入 implementer 结果前先跑门禁或提交，不要把 `implementer` 放进 `auto_import`。
 
